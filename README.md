@@ -2,8 +2,9 @@
 
 Серверный адаптер для ExoLeaf. Клиент Observable отправляет запрос через канал
 `observable:channel-c2s` и получает данные через `observable:channel-s2c`.
-На сервере нужен ExoLeaf с API `TickProfilers` и JAR этого адаптера. На клиенте
-нужен Observable с Architectury. Формат проверен по байткоду Observable 5.4.4 и
+На сервере нужен ExoLeaf с API `TickProfilers` или Paper 26.3 с Java Agent. На клиенте
+работает [Observable Client для Fabric](https://github.com/Van1llaLand/ObservableClient)
+и исходный Observable с Architectury. Формат проверен по байткоду Observable 5.4.4 и
 7.4.4. Legacy-канал Architectury оборачивает содержимое custom payload как
 `BYTE_ARRAY`: VarInt длины, затем байты. При приёме Bukkit уже получает эти
 данные, поэтому адаптер снимает эту обёртку. При отправке
@@ -140,3 +141,23 @@ allowlist, исключительность сессии, отчёты по су
 
 Настройка `notifyInterval` сохранена для совместимости со старым конфигом.
 Сейчас она не запускает уведомления и не влияет на замеры.
+
+
+## Paper 26.3 и Java Agent
+
+На ExoLeaf плагин по умолчанию использует встроенный TickProfiler API. Для Paper 26.3
+запустите сервер на JDK с модулем `jdk.attach`. Если динамическая загрузка агентов
+отключена в HotSpot, разрешите её параметром `-XX:+EnableDynamicAgentLoading`.
+
+Задайте `OBSERVABLE_AGENT_GITHUB_TOKEN` как секрет окружения с правом Contents: read
+к [приватному репозиторию агента](https://github.com/Van1llaLand/ObservableAgent).
+В конфиге ObservableBridge включите `agent.enabled`. Версия и SHA-256 по умолчанию
+закреплены за релизом агента 0.1.0. Для другой версии укажите одновременно тег и
+контрольную сумму из её релиза.
+
+Плагин асинхронно скачивает и проверяет JAR, затем запускает Attach из той же JDK.
+Последующие запуски используют проверенный локальный файл из `plugins/ObservableBridge/agent/`.
+После сообщения `Using the Observable Java Agent` доступны обычные команды и клиент
+Observable. При ошибке загрузки профилирование остаётся недоступным до устранения причины.
+Для замены версии уже загруженного агента требуется перезапуск JVM. Параметр
+`agent.prefer-native: false` позволяет проверить агент на ExoLeaf.

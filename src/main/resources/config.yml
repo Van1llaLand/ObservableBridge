@@ -19,3 +19,11 @@ diagnostics:
   enabled: false
   # JVM arguments may contain secrets; upload them only when explicitly enabled.
   include-jvm-args: false
+
+agent:
+  # Used on Paper 26.3 if the ExoLeaf tick profiler is unavailable.
+  enabled: false
+  prefer-native: true
+  version: v0.1.0
+  # Pin the SHA-256 from the release. The GitHub token is read from the process environment.
+  sha256: 'ccff3e3a5438ce7f4773d26c0b54314f14875d028094e27af119df76712e9fa4'
