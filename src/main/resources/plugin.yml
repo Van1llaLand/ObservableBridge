@@ -2,7 +2,6 @@ name: ObservableBridge
 version: 0.2.1
 main: ru.moonlightproject.dev.ObservableBridge
 author: 1VicTim1
-api-version: '1.21'
 description: Serves Observable client profiles using the ExoLeaf tick profiler API.
 commands:
   observable:
