@@ -1,4 +1,4 @@
-package land.vanilla.observable;
+package ru.moonlightproject.dev;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
