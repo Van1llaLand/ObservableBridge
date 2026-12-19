@@ -1,4 +1,4 @@
-package land.vanilla.observable;
+package ru.moonlightproject.dev;
 
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
@@ -600,11 +600,11 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
         StringBuilder plugins = new StringBuilder();
         for (var plugin : Bukkit.getPluginManager().getPlugins()) {
             if (!plugins.isEmpty()) plugins.append('\n');
-            plugins.append(plugin.getName()).append(' ').append(plugin.getDescription().getVersion());
+            plugins.append(plugin.getName()).append(' ').append(plugin.getPluginMeta().getVersion());
         }
         return new ObservableWire.Diagnostics(owner.getUniqueId().toString(), completed.startMillis(),
             durationMillis, Bukkit.getBukkitVersion(), "Paper/ExoLeaf",
-            "ObservableBridge " + this.getDescription().getVersion(), system.toString(), plugins.toString());
+            "ObservableBridge " + this.getPluginMeta().getVersion(), system.toString(), plugins.toString());
     }
 
     private void diagnostic(String message) {

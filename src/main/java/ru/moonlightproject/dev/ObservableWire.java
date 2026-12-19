@@ -1,4 +1,4 @@
-package land.vanilla.observable;
+package ru.moonlightproject.dev;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
