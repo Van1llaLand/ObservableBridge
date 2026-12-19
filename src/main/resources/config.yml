@@ -1,0 +1,21 @@
+profiler:
+  # 0 keeps every row in the final report.
+  max-result-entries: 0
+  # 0 tracks every unique row during profiling.
+  max-tracked-entries: 0
+  # Stock Observable stack sampler settings. Sampling only runs when requested by the client.
+  trace-interval-ms: 3
+  deviation-ms: 1
+  notify-interval-ms: 7200000
+  # Leave empty to disable website uploads.
+  upload-url: "https://observable.tas.sh/v1/add"
+
+access:
+  all-players-allowed: false
+  allowed-players: []
+
+diagnostics:
+  # Logs handshake channel, packet size, decoding, permission, and response; never logs packet contents.
+  enabled: false
+  # JVM arguments may contain secrets; upload them only when explicitly enabled.
+  include-jvm-args: false

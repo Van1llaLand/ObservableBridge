@@ -1,0 +1,640 @@
+package land.vanilla.observable;
+
+import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitTask;
+import ru.moonlightproject.dev.exoleaf.profiler.TickProfilers;
+
+public final class ObservableBridge extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
+    private static final String PERMISSION = "observablebridge.profile";
+    private static final String ADMIN_PERMISSION = "observablebridge.admin";
+    private static final String DEFAULT_UPLOAD_URL = "https://observable.tas.sh/v1/add";
+
+    private final Map<UUID, Long> lastRequest = new HashMap<>();
+    private TickProfilers profilers;
+    private Session session;
+    private BukkitTask finishTask;
+    private boolean exporting;
+    private int maxResultEntries;
+    private int maxTrackedEntries;
+    private int traceInterval;
+    private int deviation;
+    private int notifyInterval;
+    private boolean allPlayersAllowed;
+    private boolean includeJvmArgs;
+    private String uploadUrl;
+    private boolean diagnosticsEnabled;
+
+    private record Session(UUID owner, Measurements measurements, TickProfilers.Registration registration,
+                           int startTick, long startMillis) {}
+
+    @Override
+    public void onEnable() {
+        this.saveDefaultConfig();
+        try {
+            this.loadSettings();
+        } catch (IllegalArgumentException invalid) {
+            this.getLogger().severe("Invalid ObservableBridge configuration: " + invalid.getMessage());
+            Bukkit.getPluginManager().disablePlugin(this);
+            return;
+        }
+        try {
+            this.profilers = TickProfilers.find().orElse(null);
+        } catch (LinkageError absent) {
+            this.profilers = null;
+        }
+        if (this.profilers == null) {
+            this.getLogger().warning("The ExoLeaf tick profiler API is required.");
+            Bukkit.getPluginManager().disablePlugin(this);
+            return;
+        }
+        Bukkit.getMessenger().registerOutgoingPluginChannel(this, ObservableWire.OUT);
+        Bukkit.getMessenger().registerIncomingPluginChannel(this, ObservableWire.IN, this::onMessage);
+        Bukkit.getPluginManager().registerEvents(this, this);
+        var command = this.getCommand("observable");
+        if (command == null) {
+            this.getLogger().severe("The /observable command is missing from plugin.yml.");
+            Bukkit.getPluginManager().disablePlugin(this);
+            return;
+        }
+        command.setExecutor(this);
+        command.setTabCompleter(this);
+        this.diagnostic("Diagnostics enabled. Incoming channel: " + ObservableWire.IN
+            + "; outgoing channel: " + ObservableWire.OUT + ".");
+    }
+
+    @Override
+    public void onDisable() {
+        this.cancel();
+        Bukkit.getMessenger().unregisterIncomingPluginChannel(this);
+        Bukkit.getMessenger().unregisterOutgoingPluginChannel(this);
+        this.lastRequest.clear();
+        this.exporting = false;
+    }
+
+    private void onMessage(String channel, Player player, byte[] payload) {
+        this.diagnostic("Received plugin message on " + channel + " (" + payload.length + " bytes, thread "
+            + Thread.currentThread().getName() + ").");
+        if (!Bukkit.isPrimaryThread()) {
+            if (payload.length <= 512) {
+                byte[] copy = payload.clone();
+                Bukkit.getScheduler().runTask(this, () -> this.onMessage(channel, player, copy));
+            }
+            return;
+        }
+        if (!player.isOnline()) {
+            this.diagnostic("Ignored message from an offline player.");
+            return;
+        }
+        this.diagnostic("Player lists outbound channel: "
+            + player.getListeningPluginChannels().contains(ObservableWire.OUT));
+
+        UUID owner = player.getUniqueId();
+        long now = System.nanoTime();
+        Long last = this.lastRequest.get(owner);
+        if (last != null && now - last < 100_000_000L) {
+            this.diagnostic("Dropped request by the per-player rate limit.");
+            return;
+        }
+        this.lastRequest.put(owner, now);
+
+        try {
+            var request = ObservableWire.request(payload);
+            boolean permitted = this.profileAllowed(player);
+            this.diagnostic("Decoded " + (request.availability() ? "availability" : "profile")
+                + " request; permitted: " + permitted + "; stack sampling: " + request.sample() + ".");
+            if (request.availability()) {
+                this.send(player, ObservableWire.availability(permitted));
+                this.diagnostic("Sent availability response; permitted: " + permitted + ".");
+                return;
+            }
+            if (!permitted) {
+                this.send(player, ObservableWire.availability(false));
+                this.diagnostic("Sent permission-denied availability response.");
+                return;
+            }
+            this.startProfile(player, request.seconds(), request.sample());
+        } catch (IOException malformed) {
+            this.diagnostic("Rejected malformed request (" + payload.length + " bytes): " + malformed.getMessage());
+        }
+    }
+
+    private boolean startProfile(Player player, int seconds, boolean sample) throws IOException {
+        if (this.session != null || this.exporting) {
+            player.sendMessage("A profile is already running.");
+            return false;
+        }
+        Measurements measurements = new Measurements(this.maxResultEntries, this.maxTrackedEntries, sample,
+            this.traceInterval, this.deviation);
+        TickProfilers.Registration registration;
+        try {
+            registration = this.profilers.register(this, measurements);
+        } catch (IllegalStateException busy) {
+            measurements.stopSampling();
+            player.sendMessage("The tick profiler is in use.");
+            return false;
+        }
+        long startNanos = System.nanoTime();
+        long startMillis = System.currentTimeMillis();
+        long durationMillis = seconds * 1000L;
+        this.session = new Session(player.getUniqueId(), measurements, registration, Bukkit.getCurrentTick(), startMillis);
+        try {
+            this.broadcast(ObservableWire.started(startMillis + durationMillis));
+            player.sendMessage("Observable profile started for " + seconds + " seconds.");
+            this.finishTask = Bukkit.getScheduler().runTaskTimer(this, () -> {
+                long end = startNanos + durationMillis * 1_000_000L;
+                if (System.nanoTime() - end >= 0) this.finish();
+            }, 1L, 1L);
+            return true;
+        } catch (IOException | RuntimeException failure) {
+            this.cancel();
+            throw failure;
+        }
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (!sender.hasPermission(ADMIN_PERMISSION)) {
+            sender.sendMessage("You do not have permission to use this command.");
+            return true;
+        }
+        if (args.length == 0) {
+            sender.sendMessage("/observable config | run <seconds> | allow <player> | deny <player>");
+            sender.sendMessage("/observable set <setting> <value> | tp <dimension> position <x> <y> <z>");
+            sender.sendMessage("/observable tp <dimension> entity <id> | reset | reload");
+            sender.sendMessage("Limits: maxTrackedEntries and maxResultEntries; 0 means unlimited.");
+            return true;
+        }
+        switch (args[0].toLowerCase(Locale.ROOT)) {
+            case "config" -> this.showConfig(sender);
+            case "run" -> this.runCommand(sender, args);
+            case "allow" -> this.setPlayerAccess(sender, args, true);
+            case "deny" -> this.setPlayerAccess(sender, args, false);
+            case "set" -> this.setCommand(sender, args);
+            case "tp" -> this.teleportCommand(sender, args);
+            case "reset" -> this.resetSettings(sender);
+            case "reload" -> this.reloadSettings(sender);
+            default -> sender.sendMessage("Unknown subcommand. Use /observable for help.");
+        }
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (!sender.hasPermission(ADMIN_PERMISSION)) return List.of();
+        if (args.length == 1) return this.complete(args[0],
+            List.of("config", "run", "allow", "deny", "set", "tp", "reset", "reload"));
+        if ((args[0].equalsIgnoreCase("allow") || args[0].equalsIgnoreCase("deny")) && args.length == 2) {
+            List<String> names = new ArrayList<>();
+            for (Player player : Bukkit.getOnlinePlayers()) names.add(player.getName());
+            return this.complete(args[1], names);
+        }
+        if (args[0].equalsIgnoreCase("set")) {
+            if (args.length == 2) return this.complete(args[1], List.of("maxTrackedEntries", "maxResultEntries",
+                "traceInterval", "deviation", "notifyInterval", "allPlayersAllowed", "includeJvmArgs", "uploadURL"));
+            if (args.length == 3 && List.of("allplayersallowed", "includejvmargs", "diagnosticsenabled")
+                    .contains(args[1].toLowerCase(Locale.ROOT))) return this.complete(args[2], List.of("true", "false"));
+        }
+        if (args[0].equalsIgnoreCase("tp") && args.length == 2) {
+            List<String> worlds = new ArrayList<>();
+            for (World world : Bukkit.getWorlds()) worlds.add(world.getKey().toString());
+            return this.complete(args[1], worlds);
+        }
+        if (args[0].equalsIgnoreCase("tp") && args.length == 3) {
+            return this.complete(args[2], List.of("position", "entity"));
+        }
+        return List.of();
+    }
+
+    private List<String> complete(String prefix, List<String> values) {
+        String normalized = prefix.toLowerCase(Locale.ROOT);
+        return values.stream().filter(value -> value.toLowerCase(Locale.ROOT).startsWith(normalized)).toList();
+    }
+
+    private void runCommand(CommandSender sender, String[] args) {
+        if (args.length != 2 || !(sender instanceof Player player)) {
+            sender.sendMessage("Usage: /observable run <seconds> (run it as a player)");
+            return;
+        }
+        int seconds;
+        try {
+            seconds = Integer.parseInt(args[1]);
+        } catch (NumberFormatException invalid) {
+            sender.sendMessage("Duration must be a whole number from 1 to 3600 seconds.");
+            return;
+        }
+        if (seconds < 1 || seconds > 3600) {
+            sender.sendMessage("Duration must be between 1 and 3600 seconds.");
+            return;
+        }
+        try {
+            this.startProfile(player, seconds, false);
+        } catch (IOException error) {
+            sender.sendMessage("Could not start the Observable profile: " + error.getMessage());
+        }
+    }
+
+    private void setPlayerAccess(CommandSender sender, String[] args, boolean allow) {
+        if (args.length != 2) {
+            sender.sendMessage("Usage: /observable " + (allow ? "allow" : "deny") + " <online-player|uuid>");
+            return;
+        }
+        UUID id;
+        Player target = Bukkit.getPlayerExact(args[1]);
+        if (target != null) {
+            id = target.getUniqueId();
+        } else {
+            try {
+                id = UUID.fromString(args[1]);
+            } catch (IllegalArgumentException invalid) {
+                sender.sendMessage("Player must be online or specified by UUID.");
+                return;
+            }
+        }
+        List<String> allowed = new ArrayList<>(this.getConfig().getStringList("access.allowed-players"));
+        String value = id.toString();
+        boolean changed = allow ? !allowed.contains(value) : allowed.remove(value);
+        if (allow && changed) allowed.add(value);
+        this.getConfig().set("access.allowed-players", allowed);
+        this.saveConfig();
+        this.loadSettings();
+        sender.sendMessage((allow ? "Allowed " : "Denied ") + (target == null ? value : target.getName()) + ".");
+    }
+
+    private void setCommand(CommandSender sender, String[] args) {
+        if (args.length != 3) {
+            sender.sendMessage("Usage: /observable set <setting> <value>");
+            return;
+        }
+        String setting = args[1].toLowerCase(Locale.ROOT).replace("-", "").replace("_", "");
+        String value = args[2];
+        String path;
+        Object parsed;
+        try {
+            switch (setting) {
+                case "maxtrackedentries" -> {
+                    parsed = parseInt(value, 0, Integer.MAX_VALUE);
+                    path = "profiler.max-tracked-entries";
+                }
+                case "maxresultentries" -> {
+                    parsed = parseInt(value, 0, Integer.MAX_VALUE);
+                    path = "profiler.max-result-entries";
+                }
+                case "traceinterval" -> {
+                    parsed = parseInt(value, 1, 60_000);
+                    path = "profiler.trace-interval-ms";
+                }
+                case "deviation" -> {
+                    parsed = parseInt(value, 0, 1_000);
+                    path = "profiler.deviation-ms";
+                }
+                case "notifyinterval" -> {
+                    parsed = parseInt(value, 0, Integer.MAX_VALUE);
+                    path = "profiler.notify-interval-ms";
+                }
+                case "allplayersallowed" -> {
+                    parsed = parseBoolean(value);
+                    path = "access.all-players-allowed";
+                }
+                case "includejvmargs" -> {
+                    parsed = parseBoolean(value);
+                    path = "diagnostics.include-jvm-args";
+                }
+                case "diagnosticsenabled" -> {
+                    parsed = parseBoolean(value);
+                    path = "diagnostics.enabled";
+                }
+                case "uploadurl" -> {
+                    parsed = value.equalsIgnoreCase("off") || value.equalsIgnoreCase("none") ? "" : value;
+                    validateUploadUrl((String) parsed);
+                    path = "profiler.upload-url";
+                }
+                default -> {
+                    sender.sendMessage("Unknown setting. Use /observable config for supported settings.");
+                    return;
+                }
+            }
+        } catch (IllegalArgumentException invalid) {
+            sender.sendMessage("Invalid value: " + invalid.getMessage());
+            return;
+        }
+        this.getConfig().set(path, parsed);
+        this.loadSettings();
+        this.saveConfig();
+        sender.sendMessage("Set " + args[1] + " to " + parsed + ".");
+    }
+
+    private void showConfig(CommandSender sender) {
+        sender.sendMessage("ObservableBridge settings:");
+        sender.sendMessage("maxTrackedEntries=" + this.maxTrackedEntries + ", maxResultEntries=" + this.maxResultEntries);
+        sender.sendMessage("traceInterval=" + this.traceInterval + "ms, deviation=" + this.deviation
+            + "ms, notifyInterval=" + this.notifyInterval + "ms");
+        sender.sendMessage("allPlayersAllowed=" + this.allPlayersAllowed + ", includeJvmArgs=" + this.includeJvmArgs);
+        sender.sendMessage("uploadURL=" + (this.uploadUrl.isBlank() ? "off" : this.uploadUrl));
+        sender.sendMessage("diagnostics.enabled=" + this.diagnosticsEnabled);
+    }
+
+    private void resetSettings(CommandSender sender) {
+        this.getConfig().set("profiler.max-result-entries", 0);
+        this.getConfig().set("profiler.max-tracked-entries", 0);
+        this.getConfig().set("profiler.trace-interval-ms", 3);
+        this.getConfig().set("profiler.deviation-ms", 1);
+        this.getConfig().set("profiler.notify-interval-ms", 7_200_000);
+        this.getConfig().set("profiler.upload-url", DEFAULT_UPLOAD_URL);
+        this.getConfig().set("access.all-players-allowed", false);
+        this.getConfig().set("access.allowed-players", List.of());
+        this.getConfig().set("diagnostics.include-jvm-args", false);
+        this.getConfig().set("diagnostics.enabled", false);
+        this.loadSettings();
+        this.saveConfig();
+        sender.sendMessage("ObservableBridge settings reset to defaults.");
+    }
+
+    private void reloadSettings(CommandSender sender) {
+        this.reloadConfig();
+        try {
+            this.loadSettings();
+            sender.sendMessage("ObservableBridge configuration reloaded.");
+        } catch (IllegalArgumentException invalid) {
+            sender.sendMessage("Invalid configuration: " + invalid.getMessage());
+        }
+    }
+
+    private void teleportCommand(CommandSender sender, String[] args) {
+        if (!(sender instanceof Player player)) {
+            sender.sendMessage("This subcommand can only be used by a player.");
+            return;
+        }
+        if (args.length < 4) {
+            sender.sendMessage("Usage: /observable tp <dimension> position <x> <y> <z>");
+            sender.sendMessage("   or: /observable tp <dimension> entity <id>");
+            return;
+        }
+        World world = null;
+        for (World candidate : Bukkit.getWorlds()) {
+            if (candidate.getKey().toString().equalsIgnoreCase(args[1])
+                    || candidate.getName().equalsIgnoreCase(args[1])) {
+                world = candidate;
+                break;
+            }
+        }
+        if (world == null) {
+            sender.sendMessage("Unknown or unloaded dimension: " + args[1]);
+            return;
+        }
+        if (args[2].equalsIgnoreCase("position") && args.length == 6) {
+            try {
+                double x = Double.parseDouble(args[3]);
+                double y = Double.parseDouble(args[4]);
+                double z = Double.parseDouble(args[5]);
+                if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+                    throw new NumberFormatException("coordinates must be finite");
+                }
+                Location destination = new Location(world, x, y, z, 0.0F, 0.0F);
+                player.teleport(destination);
+                sender.sendMessage("Teleported to " + args[1] + " " + x + " " + y + " " + z + ".");
+            } catch (NumberFormatException invalid) {
+                sender.sendMessage("Coordinates must be finite numbers.");
+            }
+            return;
+        }
+        if (args[2].equalsIgnoreCase("entity") && args.length == 4) {
+            int entityId;
+            try {
+                entityId = Integer.parseInt(args[3]);
+            } catch (NumberFormatException invalid) {
+                sender.sendMessage("Entity id must be a whole number.");
+                return;
+            }
+            for (Entity entity : world.getEntities()) {
+                if (entity.getEntityId() == entityId) {
+                    player.teleport(entity.getLocation());
+                    sender.sendMessage("Teleported to entity " + entityId + ".");
+                    return;
+                }
+            }
+            sender.sendMessage("Entity " + entityId + " was not found in " + args[1] + ".");
+            return;
+        }
+        sender.sendMessage("Usage: /observable tp <dimension> position <x> <y> <z>");
+        sender.sendMessage("   or: /observable tp <dimension> entity <id>");
+    }
+
+    private static int parseInt(String value, int minimum, int maximum) {
+        int parsed;
+        try {
+            parsed = Integer.parseInt(value);
+        } catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException("expected a whole number");
+        }
+        if (parsed < minimum || parsed > maximum) {
+            throw new IllegalArgumentException("value must be between " + minimum + " and " + maximum);
+        }
+        return parsed;
+    }
+
+    private static boolean parseBoolean(String value) {
+        if (value.equalsIgnoreCase("true")) return true;
+        if (value.equalsIgnoreCase("false")) return false;
+        throw new IllegalArgumentException("expected true or false");
+    }
+
+    private static void validateUploadUrl(String url) {
+        if (url.isBlank()) return;
+        URI uri;
+        try {
+            uri = URI.create(url);
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException("upload URL must be a valid HTTP(S) URL");
+        }
+        String scheme = uri.getScheme();
+        if (uri.getHost() == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+            throw new IllegalArgumentException("upload URL must be an absolute HTTP(S) URL");
+        }
+    }
+
+    private void loadSettings() {
+        int resultLimit = this.getConfig().getInt("profiler.max-result-entries", 0);
+        int trackingLimit = this.getConfig().getInt("profiler.max-tracked-entries", 0);
+        int interval = this.getConfig().getInt("profiler.trace-interval-ms", 3);
+        int jitter = this.getConfig().getInt("profiler.deviation-ms", 1);
+        int notificationInterval = this.getConfig().getInt("profiler.notify-interval-ms", 7_200_000);
+        String target = this.getConfig().getString("profiler.upload-url", DEFAULT_UPLOAD_URL);
+        if (resultLimit < 0 || trackingLimit < 0) throw new IllegalArgumentException("profiler limits cannot be negative");
+        if (interval < 1 || interval > 60_000) throw new IllegalArgumentException("trace-interval-ms must be 1..60000");
+        if (jitter < 0 || jitter > 1_000) throw new IllegalArgumentException("deviation-ms must be 0..1000");
+        if (notificationInterval < 0) throw new IllegalArgumentException("notify-interval-ms cannot be negative");
+        validateUploadUrl(target == null ? "" : target);
+        this.maxResultEntries = resultLimit;
+        this.maxTrackedEntries = trackingLimit;
+        this.traceInterval = interval;
+        this.deviation = jitter;
+        this.notifyInterval = notificationInterval;
+        this.uploadUrl = target == null ? "" : target;
+        this.allPlayersAllowed = this.getConfig().getBoolean("access.all-players-allowed", false);
+        this.includeJvmArgs = this.getConfig().getBoolean("diagnostics.include-jvm-args", false);
+        this.diagnosticsEnabled = this.getConfig().getBoolean("diagnostics.enabled", false);
+    }
+
+    private void finish() {
+        Session completed = this.session;
+        if (completed == null) return;
+        this.cancel(false);
+        int ticks = Math.max(1, Bukkit.getCurrentTick() - completed.startTick());
+        Player owner = Bukkit.getPlayer(completed.owner());
+        if (!this.allowed(owner)) {
+            completed.measurements().stopSampling();
+            return;
+        }
+        long durationMillis = Math.max(0L, System.currentTimeMillis() - completed.startMillis());
+        ObservableWire.Diagnostics diagnostics = this.diagnostics(completed, owner, durationMillis);
+        String uploadEndpoint = this.uploadUrl;
+        try {
+            this.send(owner, ObservableWire.signal("ProfilingCompleted"));
+        } catch (IOException | RuntimeException error) {
+            this.getLogger().warning("Could not encode completion: " + error.getMessage());
+        }
+
+        this.exporting = true;
+        // The next scheduler cycle puts a server-tick boundary between close and exporting.
+        Bukkit.getScheduler().runTask(this, () -> Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            try {
+                boolean drained;
+                try {
+                    drained = completed.measurements().awaitQuiescence(10_000L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while waiting for tick callbacks", interrupted);
+                }
+                if (!drained) {
+                    throw new IOException("Tick callbacks did not finish within 10 seconds");
+                }
+                completed.measurements().stopSampling();
+                Measurements.Snapshot snapshot = completed.measurements().snapshot();
+                if (snapshot.trackingTruncated()) {
+                    this.getLogger().warning("Profiler reached max-tracked-entries; some entries were not tracked.");
+                }
+                if (snapshot.resultTruncated()) {
+                    this.getLogger().info("Profiler report limited to max-result-entries; retaining highest cumulative tick times.");
+                }
+                String link = null;
+                if (uploadEndpoint != null && !uploadEndpoint.isBlank()) {
+                    try {
+                        byte[] report = ObservableWire.reportJson(snapshot.rows(), ticks, snapshot.traces(), diagnostics);
+                        link = ProfileUploader.upload(uploadEndpoint, report);
+                        this.getLogger().info("Uploaded Observable profile successfully.");
+                    } catch (IOException uploadFailure) {
+                        this.getLogger().warning("Could not upload Observable profile: " + uploadFailure.getMessage());
+                    }
+                }
+                List<byte[]> reply = ObservableWire.result(snapshot.rows(), ticks, link, snapshot.traces());
+                Bukkit.getScheduler().runTask(this, () -> {
+                    this.exporting = false;
+                    Player recipient = Bukkit.getPlayer(completed.owner());
+                    if (recipient == owner && this.allowed(recipient)) this.send(recipient, reply);
+                });
+            } catch (IOException | RuntimeException error) {
+                completed.measurements().stopSampling();
+                this.getLogger().warning("Could not export Observable profile: " + error.getMessage());
+                if (this.isEnabled()) Bukkit.getScheduler().runTask(this, () -> {
+                    this.exporting = false;
+                    if (this.allowed(owner)) {
+                        try {
+                            this.send(owner, ObservableWire.signal("ProfilerInactive"));
+                        } catch (IOException sendFailure) {
+                            this.getLogger().warning("Could not send profiler status: " + sendFailure.getMessage());
+                        }
+                    }
+                });
+            }
+        }));
+    }
+
+    private boolean allowed(Player player) {
+        return player != null && player.isOnline() && this.profileAllowed(player);
+    }
+
+    private boolean profileAllowed(Player player) {
+        return player.hasPermission(PERMISSION) || player.hasPermission(ADMIN_PERMISSION) || this.allPlayersAllowed
+            || this.getConfig().getStringList("access.allowed-players").contains(player.getUniqueId().toString());
+    }
+
+    private ObservableWire.Diagnostics diagnostics(Session completed, Player owner, long durationMillis) {
+        Runtime runtime = Runtime.getRuntime();
+        StringBuilder system = new StringBuilder()
+            .append("Java: ").append(System.getProperty("java.version")).append('\n')
+            .append("OS: ").append(System.getProperty("os.name")).append(' ')
+            .append(System.getProperty("os.version")).append(" (").append(System.getProperty("os.arch")).append(")\n")
+            .append("Processors: ").append(runtime.availableProcessors()).append('\n')
+            .append("Max memory: ").append(runtime.maxMemory()).append('\n');
+        if (this.includeJvmArgs) {
+            system.append("JVM arguments: ")
+                .append(String.join(" ", ManagementFactory.getRuntimeMXBean().getInputArguments()));
+        } else {
+            system.append("JVM arguments: <REDACTED>");
+        }
+        StringBuilder plugins = new StringBuilder();
+        for (var plugin : Bukkit.getPluginManager().getPlugins()) {
+            if (!plugins.isEmpty()) plugins.append('\n');
+            plugins.append(plugin.getName()).append(' ').append(plugin.getDescription().getVersion());
+        }
+        return new ObservableWire.Diagnostics(owner.getUniqueId().toString(), completed.startMillis(),
+            durationMillis, Bukkit.getBukkitVersion(), "Paper/ExoLeaf",
+            "ObservableBridge " + this.getDescription().getVersion(), system.toString(), plugins.toString());
+    }
+
+    private void diagnostic(String message) {
+        if (this.diagnosticsEnabled) this.getLogger().info("[diagnostics] " + message);
+    }
+
+    private void send(Player player, List<byte[]> packets) {
+        for (byte[] packet : packets) player.sendPluginMessage(this, ObservableWire.OUT, packet);
+    }
+
+    private void broadcast(List<byte[]> packets) {
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (player.getListeningPluginChannels().contains(ObservableWire.OUT)) this.send(player, packets);
+        }
+    }
+
+    private void cancel() {
+        this.cancel(true);
+    }
+
+    private void cancel(boolean stopSampling) {
+        if (this.finishTask != null) this.finishTask.cancel();
+        this.finishTask = null;
+        if (this.session != null) {
+            this.session.registration().close();
+            if (stopSampling) this.session.measurements().stopSampling();
+        }
+        this.session = null;
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        UUID owner = event.getPlayer().getUniqueId();
+        this.lastRequest.remove(owner);
+        if (this.session != null && this.session.owner().equals(owner)) this.cancel();
+    }
+}
