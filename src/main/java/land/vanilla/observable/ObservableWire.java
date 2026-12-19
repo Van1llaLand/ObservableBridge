@@ -5,7 +5,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -45,7 +44,7 @@ final class ObservableWire {
         if (!name.equals(C2S + "RequestAvailability") && !name.equals(C2S + "InitTPSProfile")) {
             String safeName = name.replaceAll("[^A-Za-z0-9_.$]", "?");
             throw new IOException("Unknown Observable request type (remaining=" + envelope.remaining()
-                + ", packetHex=" + HexFormat.of().formatHex(packet) + "): " + safeName);
+                + "): " + safeName);
         }
         byte[] compressed = envelope.bytes(envelope.length(512));
         if (envelope.remaining() != 0) throw new IOException("Trailing request bytes");

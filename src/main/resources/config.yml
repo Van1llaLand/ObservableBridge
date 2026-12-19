@@ -7,8 +7,8 @@ profiler:
   trace-interval-ms: 3
   deviation-ms: 1
   notify-interval-ms: 7200000
-  # Leave empty to disable website uploads.
-  upload-url: "https://observable.tas.sh/v1/add"
+  # Optional. Reports include coordinates and server diagnostics.
+  upload-url: ""
 
 access:
   all-players-allowed: false

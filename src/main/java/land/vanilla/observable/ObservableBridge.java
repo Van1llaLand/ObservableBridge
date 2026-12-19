@@ -28,7 +28,7 @@ import ru.moonlightproject.dev.exoleaf.profiler.TickProfilers;
 public final class ObservableBridge extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
     private static final String PERMISSION = "observablebridge.profile";
     private static final String ADMIN_PERMISSION = "observablebridge.admin";
-    private static final String DEFAULT_UPLOAD_URL = "https://observable.tas.sh/v1/add";
+    private static final String DEFAULT_UPLOAD_URL = "";
 
     private final Map<UUID, Long> lastRequest = new HashMap<>();
     private TickProfilers profilers;
@@ -150,7 +150,7 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
         try {
             registration = this.profilers.register(this, measurements);
         } catch (IllegalStateException busy) {
-            measurements.stopSampling();
+            measurements.requestSamplerStop();
             player.sendMessage("The tick profiler is in use.");
             return false;
         }
@@ -411,8 +411,8 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
                     throw new NumberFormatException("coordinates must be finite");
                 }
                 Location destination = new Location(world, x, y, z, 0.0F, 0.0F);
-                player.teleport(destination);
-                sender.sendMessage("Teleported to " + args[1] + " " + x + " " + y + " " + z + ".");
+                player.teleportAsync(destination).whenComplete((success, error) -> this.teleportFeedback(player,
+                    "Teleported to " + args[1] + " " + x + " " + y + " " + z + ".", success, error));
             } catch (NumberFormatException invalid) {
                 sender.sendMessage("Coordinates must be finite numbers.");
             }
@@ -428,8 +428,9 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
             }
             for (Entity entity : world.getEntities()) {
                 if (entity.getEntityId() == entityId) {
-                    player.teleport(entity.getLocation());
-                    sender.sendMessage("Teleported to entity " + entityId + ".");
+                    if (entity instanceof Player target && !player.canSee(target)) break;
+                    player.teleportAsync(entity.getLocation()).whenComplete((success, error) -> this.teleportFeedback(player,
+                        "Teleported to entity " + entityId + ".", success, error));
                     return;
                 }
             }
@@ -438,6 +439,14 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
         }
         sender.sendMessage("Usage: /observable tp <dimension> position <x> <y> <z>");
         sender.sendMessage("   or: /observable tp <dimension> entity <id>");
+    }
+
+    private void teleportFeedback(Player player, String successMessage, Boolean success, Throwable error) {
+        if (this.isEnabled()) Bukkit.getScheduler().runTask(this, () -> {
+            if (player.isOnline()) {
+                player.sendMessage(error == null && Boolean.TRUE.equals(success) ? successMessage : "Teleport cancelled or failed.");
+            }
+        });
     }
 
     private static int parseInt(String value, int minimum, int maximum) {
@@ -499,11 +508,11 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
     private void finish() {
         Session completed = this.session;
         if (completed == null) return;
-        this.cancel(false);
+        this.cancel();
         int ticks = Math.max(1, Bukkit.getCurrentTick() - completed.startTick());
         Player owner = Bukkit.getPlayer(completed.owner());
         if (!this.allowed(owner)) {
-            completed.measurements().stopSampling();
+            this.sendInactive();
             return;
         }
         long durationMillis = Math.max(0L, System.currentTimeMillis() - completed.startMillis());
@@ -551,6 +560,7 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
                 Bukkit.getScheduler().runTask(this, () -> {
                     this.exporting = false;
                     Player recipient = Bukkit.getPlayer(completed.owner());
+                    this.sendInactive();
                     if (recipient == owner && this.allowed(recipient)) this.send(recipient, reply);
                 });
             } catch (IOException | RuntimeException error) {
@@ -558,13 +568,7 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
                 this.getLogger().warning("Could not export Observable profile: " + error.getMessage());
                 if (this.isEnabled()) Bukkit.getScheduler().runTask(this, () -> {
                     this.exporting = false;
-                    if (this.allowed(owner)) {
-                        try {
-                            this.send(owner, ObservableWire.signal("ProfilerInactive"));
-                        } catch (IOException sendFailure) {
-                            this.getLogger().warning("Could not send profiler status: " + sendFailure.getMessage());
-                        }
-                    }
+                    this.sendInactive();
                 });
             }
         }));
@@ -617,16 +621,20 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
         }
     }
 
-    private void cancel() {
-        this.cancel(true);
+    private void sendInactive() {
+        try {
+            this.broadcast(ObservableWire.signal("ProfilerInactive"));
+        } catch (IOException failure) {
+            this.getLogger().warning("Could not encode profiler status: " + failure.getMessage());
+        }
     }
 
-    private void cancel(boolean stopSampling) {
+    private void cancel() {
         if (this.finishTask != null) this.finishTask.cancel();
         this.finishTask = null;
         if (this.session != null) {
+            this.session.measurements().stopCollecting();
             this.session.registration().close();
-            if (stopSampling) this.session.measurements().stopSampling();
         }
         this.session = null;
     }
@@ -635,6 +643,9 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
     public void onQuit(PlayerQuitEvent event) {
         UUID owner = event.getPlayer().getUniqueId();
         this.lastRequest.remove(owner);
-        if (this.session != null && this.session.owner().equals(owner)) this.cancel();
+        if (this.session != null && this.session.owner().equals(owner)) {
+            this.cancel();
+            this.sendInactive();
+        }
     }
 }

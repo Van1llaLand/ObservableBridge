@@ -21,6 +21,7 @@ final class Measurements implements TickProfiler {
     private final int maxResultEntries;
     private final int maxTrackedEntries;
     private final AtomicInteger inFlight = new AtomicInteger();
+    private volatile boolean accepting = true;
     private final AtomicInteger trackedRows = new AtomicInteger();
     private final AtomicBoolean trackingTruncated = new AtomicBoolean();
     private final Map<Thread, ThreadState> activeThreads;
@@ -52,20 +53,24 @@ final class Measurements implements TickProfiler {
     @Override
     public void onTickStart(TickKind kind, World world, int x, int y, int z, String type, int entityId,
                             UUID entityUuid) {
-        this.inFlight.incrementAndGet();
-        if (this.activeThreads == null || kind == TickKind.CHUNK) return;
-        Thread thread = Thread.currentThread();
-        ThreadState state = this.activeThreads.computeIfAbsent(thread, ignored -> new ThreadState());
-        TraceKey key = new TraceKey(world.getKey().toString(), entityUuid == null ? x : 0,
-            entityUuid == null ? y : 0, entityUuid == null ? z : 0, entityUuid);
-        state.current = new Frame(key, state.current);
+        if (this.activeThreads == null || kind == TickKind.CHUNK || !this.enterCallback()) return;
+        try {
+            Thread thread = Thread.currentThread();
+            ThreadState state = this.activeThreads.computeIfAbsent(thread, ignored -> new ThreadState());
+            TraceKey key = new TraceKey(world.getKey().toString(), entityUuid == null ? x : 0,
+                entityUuid == null ? y : 0, entityUuid == null ? z : 0, entityUuid);
+            state.current = new Frame(key, state.current);
+        } finally {
+            this.inFlight.decrementAndGet();
+        }
     }
 
     @Override
     public void onTickEnd(TickKind kind, World world, int x, int y, int z, String type, int entityId,
                           UUID entityUuid, long nanos) {
+        if (kind == TickKind.CHUNK || !this.enterCallback()) return;
         try {
-            if (this.activeThreads != null && kind != TickKind.CHUNK) {
+            if (this.activeThreads != null) {
                 Thread thread = Thread.currentThread();
                 ThreadState state = this.activeThreads.get(thread);
                 if (state != null) {
@@ -74,8 +79,6 @@ final class Measurements implements TickProfiler {
                     if (state.current == null) this.activeThreads.remove(thread, state);
                 }
             }
-            // Chunk timing is inclusive and Observable has no separate chunk category.
-            if (kind == TickKind.CHUNK) return;
             Thread thread = Thread.currentThread();
             Collector collector = this.threads.get(thread);
             if (collector == null) {
@@ -152,6 +155,23 @@ final class Measurements implements TickProfiler {
         return new Snapshot(result, this.serverTraces == null ? ObservableWire.Trace.empty() : this.serverTraces.toTrace(),
             this.trackingTruncated.get(),
             this.maxResultEntries > 0 && combined.size() > this.maxResultEntries);
+    }
+
+    private boolean enterCallback() {
+        this.inFlight.incrementAndGet();
+        if (this.accepting) return true;
+        this.inFlight.decrementAndGet();
+        return false;
+    }
+
+    // ExoLeaf is allowed to omit an end callback after a registration closes.
+    void stopCollecting() {
+        this.accepting = false;
+        this.requestSamplerStop();
+    }
+
+    void requestSamplerStop() {
+        if (this.samplerThread != null) this.samplerThread.interrupt();
     }
 
     boolean awaitQuiescence(long timeoutMillis) throws InterruptedException {
