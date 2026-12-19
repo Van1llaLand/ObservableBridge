@@ -23,7 +23,6 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
-import ru.moonlightproject.dev.exoleaf.profiler.TickProfilers;
 
 public final class ObservableBridge extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
     private static final String PERMISSION = "observablebridge.profile";
@@ -31,7 +30,8 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
     private static final String DEFAULT_UPLOAD_URL = "";
 
     private final Map<UUID, Long> lastRequest = new HashMap<>();
-    private TickProfilers profilers;
+    private volatile TickBackend profilers;
+    private BukkitTask agentLoadTask;
     private Session session;
     private BukkitTask finishTask;
     private boolean exporting;
@@ -45,7 +45,7 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
     private String uploadUrl;
     private boolean diagnosticsEnabled;
 
-    private record Session(UUID owner, Measurements measurements, TickProfilers.Registration registration,
+    private record Session(UUID owner, Measurements measurements, Runnable registration,
                            int startTick, long startMillis) {}
 
     @Override
@@ -58,16 +58,7 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
             Bukkit.getPluginManager().disablePlugin(this);
             return;
         }
-        try {
-            this.profilers = TickProfilers.find().orElse(null);
-        } catch (LinkageError absent) {
-            this.profilers = null;
-        }
-        if (this.profilers == null) {
-            this.getLogger().warning("The ExoLeaf tick profiler API is required.");
-            Bukkit.getPluginManager().disablePlugin(this);
-            return;
-        }
+        this.configureTickBackend();
         Bukkit.getMessenger().registerOutgoingPluginChannel(this, ObservableWire.OUT);
         Bukkit.getMessenger().registerIncomingPluginChannel(this, ObservableWire.IN, this::onMessage);
         Bukkit.getPluginManager().registerEvents(this, this);
@@ -83,9 +74,50 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
             + "; outgoing channel: " + ObservableWire.OUT + ".");
     }
 
+    private void configureTickBackend() {
+        boolean agentEnabled = this.getConfig().getBoolean("agent.enabled", false);
+        if (!agentEnabled || this.getConfig().getBoolean("agent.prefer-native", true)) {
+            try {
+                this.profilers = NativeTickBackend.find(this);
+            } catch (LinkageError absent) {
+                this.profilers = null;
+            }
+        }
+        if (this.profilers != null) {
+            this.getLogger().info("Using the ExoLeaf tick profiler API.");
+            return;
+        }
+        if (!agentEnabled) {
+            this.getLogger().warning("Profiling unavailable. Install the ExoLeaf API or enable the Observable Java Agent.");
+            return;
+        }
+
+        String version = this.getConfig().getString("agent.version");
+        String checksum = this.getConfig().getString("agent.sha256");
+        if (!Bukkit.getMinecraftVersion().equals("26.3")) {
+            this.getLogger().warning("The Observable Java Agent currently supports Minecraft 26.3.");
+            return;
+        }
+        this.agentLoadTask = Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            try {
+                var backend = AgentTickBackend.load(this.getDataFolder().toPath(), version, checksum);
+                if (this.isEnabled()) {
+                    this.profilers = backend;
+                    this.getLogger().info("Using the Observable Java Agent.");
+                }
+            } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError failure) {
+                this.getLogger().warning("Observable Java Agent could not start: " + failure.getMessage());
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
     @Override
     public void onDisable() {
+        if (this.agentLoadTask != null) this.agentLoadTask.cancel();
         this.cancel();
+        this.profilers = null;
         Bukkit.getMessenger().unregisterIncomingPluginChannel(this);
         Bukkit.getMessenger().unregisterOutgoingPluginChannel(this);
         this.lastRequest.clear();
@@ -144,11 +176,16 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
             player.sendMessage("A profile is already running.");
             return false;
         }
+        TickBackend backend = this.profilers;
+        if (backend == null) {
+            player.sendMessage("The tick profiler is unavailable. Check the server log.");
+            return false;
+        }
         Measurements measurements = new Measurements(this.maxResultEntries, this.maxTrackedEntries, sample,
             this.traceInterval, this.deviation);
-        TickProfilers.Registration registration;
+        Runnable registration;
         try {
-            registration = this.profilers.register(this, measurements);
+            registration = backend.register(measurements);
         } catch (IllegalStateException busy) {
             measurements.requestSamplerStop();
             player.sendMessage("The tick profiler is in use.");
@@ -634,7 +671,7 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
         this.finishTask = null;
         if (this.session != null) {
             this.session.measurements().stopCollecting();
-            this.session.registration().close();
+            this.session.registration().run();
         }
         this.session = null;
     }

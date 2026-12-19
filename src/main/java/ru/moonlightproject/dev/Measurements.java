@@ -13,10 +13,8 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.bukkit.World;
-import ru.moonlightproject.dev.exoleaf.profiler.TickKind;
-import ru.moonlightproject.dev.exoleaf.profiler.TickProfiler;
 
-final class Measurements implements TickProfiler {
+final class Measurements {
     private final Map<Thread, Collector> threads = new ConcurrentHashMap<>();
     private final int maxResultEntries;
     private final int maxTrackedEntries;
@@ -50,10 +48,9 @@ final class Measurements implements TickProfiler {
         }
     }
 
-    @Override
-    public void onTickStart(TickKind kind, World world, int x, int y, int z, String type, int entityId,
+    void onTickStart(World world, int x, int y, int z, String type, int entityId,
                             UUID entityUuid) {
-        if (this.activeThreads == null || kind == TickKind.CHUNK || !this.enterCallback()) return;
+        if (this.activeThreads == null || !this.enterCallback()) return;
         try {
             Thread thread = Thread.currentThread();
             ThreadState state = this.activeThreads.computeIfAbsent(thread, ignored -> new ThreadState());
@@ -65,10 +62,9 @@ final class Measurements implements TickProfiler {
         }
     }
 
-    @Override
-    public void onTickEnd(TickKind kind, World world, int x, int y, int z, String type, int entityId,
+    void onTickEnd(World world, int x, int y, int z, String type, int entityId,
                           UUID entityUuid, long nanos) {
-        if (kind == TickKind.CHUNK || !this.enterCallback()) return;
+        if (!this.enterCallback()) return;
         try {
             if (this.activeThreads != null) {
                 Thread thread = Thread.currentThread();
