@@ -92,8 +92,8 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
             return;
         }
 
-        String version = this.getConfig().getString("agent.version", "");
-        String checksum = this.getConfig().getString("agent.sha256", "");
+        String version = this.getConfig().getString("agent.version");
+        String checksum = this.getConfig().getString("agent.sha256");
         if (!Bukkit.getMinecraftVersion().equals("26.3")) {
             this.getLogger().warning("The Observable Java Agent currently supports Minecraft 26.3.");
             return;
