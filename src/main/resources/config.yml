@@ -21,7 +21,7 @@ diagnostics:
   include-jvm-args: false
 
 agent:
-  # Used on Paper 26.3 if the ExoLeaf tick profiler is unavailable.
+  # Used if the ExoLeaf tick profiler API is unavailable.
   enabled: false
   prefer-native: true
   version: v0.1.0

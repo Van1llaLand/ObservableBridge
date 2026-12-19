@@ -1,6 +1,6 @@
 # ObservableBridge
 
-Серверный адаптер для Paper 26.3 с Java Agent. Клиент Observable отправляет запрос через канал
+Серверный адаптер для Paper с необязательным Java Agent. Клиент Observable отправляет запрос через канал
 `observable:channel-c2s` и получает данные через `observable:channel-s2c`. На клиенте
 работает [Observable Client для Fabric](https://github.com/Van1llaLand/ObservableClient)
 и исходный Observable с Architectury. Формат проверен по байткоду Observable 5.4.4 и
@@ -105,10 +105,12 @@ allowlist, исключительность сессии, отчёты по су
 Настройка `notifyInterval` сохранена для совместимости со старым конфигом.
 Сейчас она не запускает уведомления и не влияет на замеры.
 
-## Paper 26.3 и Java Agent
+## Paper и Java Agent
 
-Для Paper 26.3 запустите сервер на JDK с модулем `jdk.attach`. Если динамическая загрузка агентов
-отключена в HotSpot, разрешите её параметром `-XX:+EnableDynamicAgentLoading`.
+Для Java Agent запустите сервер на JDK с модулем `jdk.attach`. Плагин пытается запустить
+выбранный агент независимо от версии Minecraft; совместимость зависит от самого агента и
+версии сервера. Если динамическая загрузка агентов отключена в HotSpot, разрешите её
+параметром `-XX:+EnableDynamicAgentLoading`.
 
 Задайте `OBSERVABLE_AGENT_GITHUB_TOKEN` как секрет окружения с правом Contents: read
 к [приватному репозиторию агента](https://github.com/Van1llaLand/ObservableAgent).
