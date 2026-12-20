@@ -126,6 +126,7 @@ final class AgentTickBackend implements TickBackend {
                 int y = (int) invoke(position, "getY");
                 int z = (int) invoke(position, "getZ");
                 String name = this.typeName(kind, subject);
+                if (name == null) return null;
                 context = new Context(world, x, y, z, name, -1, null);
             }
             this.measurements.onTickStart(context.world, context.x, context.y, context.z, context.type,
@@ -140,16 +141,23 @@ final class AgentTickBackend implements TickBackend {
         }
 
         private String typeName(String kind, Object subject) throws ReflectiveOperationException {
-            // The tick target is authoritative, including fluid ticks inside waterlogged blocks.
-            // Bukkit's legacy plugin compatibility layer may remap Material return values.
-            boolean usesType = kind.equals("BLOCK_ENTITY") || kind.equals("SCHEDULED_FLUID")
-                || subject.getClass().getName().equals(FLUID_STATE);
-            Object holder = usesType ? invoke(invoke(subject, "getType"), "builtInRegistryHolder")
-                : invoke(subject, "typeHolder");
-            String cached = this.typeNames.get(holder);
+            // Derive the registry key from the tick target, including fluid in waterlogged blocks.
+            String registry = switch (kind) {
+                case "BLOCK_ENTITY" -> "BLOCK_ENTITY_TYPE";
+                case "SCHEDULED_FLUID" -> "FLUID";
+                default -> subject.getClass().getName().equals(FLUID_STATE) ? "FLUID" : "BLOCK";
+            };
+            Object type = invoke(subject, registry.equals("BLOCK") ? "getBlock" : "getType");
+            String cached = this.typeNames.get(type);
             if (cached != null) return cached;
-            String name = invoke(invoke(holder, "key"), "identifier").toString();
-            this.typeNames.putIfAbsent(holder, name);
+            ClassLoader loader = type.getClass().getClassLoader();
+            Class<?> registries = Class.forName("net.minecraft.core.registries.BuiltInRegistries", false, loader);
+            Object registryInstance = registries.getField(registry).get(null);
+            Class<?> registryType = Class.forName("net.minecraft.core.Registry", false, loader);
+            Object key = registryType.getMethod("getKey", Object.class).invoke(registryInstance, type);
+            if (key == null) return null;
+            String name = key.toString();
+            this.typeNames.putIfAbsent(type, name);
             return name;
         }
 

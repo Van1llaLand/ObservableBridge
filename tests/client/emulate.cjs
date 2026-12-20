@@ -28,7 +28,7 @@ function request(client,name,body=Buffer.alloc(0),wrapped=true){
 }
 function start(c,seconds,sample){request(c,'InitTPSProfile',Buffer.concat([Buffer.from([8]),vi(seconds),Buffer.from([16,+sample])]))}
 function client(username,version) {
- const cl=mc.createClient({host:'127.0.0.1',port:25589,username,version,auth:'offline'});
+ const cl=mc.createClient({host:'127.0.0.1',port:Number(process.env.OBSERVABLE_TEST_PORT || 25589),username,version,auth:'offline'});
  const signals=[] , chat=[] , positions=[]; let parts=null, playing=false;
  cl.on('error', e=>console.error(username,e.message));
  cl.on('end', reason=>console.log(username,'disconnected',typeof reason==='string'?reason:''));
@@ -60,7 +60,35 @@ function report(packet){
  return {entities:groups(1),blocks:groups(2),trace:all(d,3)[0],ticks:Number(all(d,4)[0]),link:all(packet.data,2)[0]?.toString()};
 }
 const step = (s)=>console.log('PASS',s);
+async function smoke() {
+ const admin=client('ObsAdmin',process.env.OBSERVABLE_TEST_CLIENT || '1.21.4');
+ try {
+  await until(admin.play,'client joined',35000);
+  await wait(1000);
+  admin.cl.chat('/gamemode creative');
+  admin.cl.chat('/tp @s 0 -59 0');
+  admin.cl.chat('/setblock 1 -59 0 minecraft:hopper');
+  admin.cl.chat('/summon minecraft:villager 2 -59 0 {NoAI:1b,PersistenceRequired:1b}');
+  await until(()=>admin.chat.some(s=>s.includes('Summoned') || s.includes('commands.summon.success')),'spawn villager');
+  request(admin.cl,'RequestAvailability');
+  assert.equal((await until(()=>admin.signals.find(x=>x.type==='Availability'),'availability')).data[0],0);
+  await wait(200);
+  start(admin.cl,3,false);
+  const result=report(await until(()=>admin.signals.find(x=>x.type==='ProfilingResult'),'timings report',20000));
+  assert(result.ticks>0, 'report tick count');
+  assert(result.entities.some(row=>all(row,3)[0].toString()==='minecraft:villager'), 'villager in report');
+  assert(result.blocks.some(row=>all(row,3)[0].toString()==='minecraft:hopper'), 'hopper in report');
+  const before=admin.positions.length;
+  admin.cl.chat('/observable tp minecraft:overworld position 3 80 4');
+  await until(()=>admin.positions.slice(before).some(p=>p.x===3&&p.y===80&&p.z===4),'position teleport');
+  step('plugin availability, nonempty block and entity profile, and position teleport');
+ } finally {
+  admin.cl.end('emulator done');
+ }
+}
+
 (async()=>{
+ if(process.argv.includes('--smoke')) return smoke();
  const admin=client('ObsAdmin','1.21.4'), guest=client('ObsGuest','1.21.1');
  let mock;
  try {
