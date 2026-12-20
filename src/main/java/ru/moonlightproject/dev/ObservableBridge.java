@@ -95,9 +95,10 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
 
         String version = this.getConfig().getString("agent.version");
         String checksum = this.getConfig().getString("agent.sha256");
+        ClassLoader serverLoader = this.getServer().getClass().getClassLoader();
         this.agentLoadTask = Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
             try {
-                var backend = AgentTickBackend.load(this.getDataFolder().toPath(), version, checksum);
+                var backend = AgentTickBackend.load(this.getDataFolder().toPath(), version, checksum, serverLoader);
                 if (this.isEnabled()) {
                     this.profilers = backend;
                     this.getLogger().info("Using the Observable Java Agent.");

@@ -7,6 +7,7 @@ import java.lang.invoke.MethodType;
 import java.nio.file.Path;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.jar.JarFile;
 import org.bukkit.World;
 import org.bukkit.entity.Entity;
 
@@ -18,7 +19,7 @@ final class AgentTickBackend implements TickBackend {
 
     private record Context(World world, int x, int y, int z, String type, int id, UUID uuid) {}
 
-    static TickBackend load(Path dataDirectory, String version, String sha256)
+    static TickBackend load(Path dataDirectory, String version, String sha256, ClassLoader serverLoader)
             throws IOException, ReflectiveOperationException, InterruptedException {
         Path jar = AgentDownload.locate(dataDirectory, version, sha256);
         ClassLoader system = ClassLoader.getSystemClassLoader();
@@ -26,6 +27,7 @@ final class AgentTickBackend implements TickBackend {
         Class<?> hooks;
         synchronized (system) {
             if (!ready(system, version)) {
+                verifyHookVisibility(jar, serverLoader, system);
                 Path java = ProcessHandle.current().info().command().map(Path::of).orElseThrow(
                     () -> new IOException("The path to the running JVM is unavailable"));
                 ProcessBuilder command = new ProcessBuilder(java.toString(), "--add-modules=jdk.attach", "-cp",
@@ -46,6 +48,18 @@ final class AgentTickBackend implements TickBackend {
         }
         return new AgentTickBackend(MethodHandles.publicLookup().findStatic(hooks, "register",
             MethodType.methodType(Runnable.class, MethodHandle.class, MethodHandle.class)));
+    }
+
+    private static void verifyHookVisibility(Path jar, ClassLoader serverLoader, ClassLoader system) throws IOException {
+        for (ClassLoader loader = serverLoader; loader != null; loader = loader.getParent()) {
+            if (loader == system) return;
+        }
+        try (JarFile agent = new JarFile(jar.toFile())) {
+            if (agent.getJarEntry("observable-bootstrap.jar") == null) {
+                throw new IOException("This server's class loader requires an Observable Agent with bootstrap hooks. "
+                    + "Use a build containing observable-bootstrap.jar.");
+            }
+        }
     }
 
     private static boolean ready(ClassLoader system, String version) throws ReflectiveOperationException, IOException {
