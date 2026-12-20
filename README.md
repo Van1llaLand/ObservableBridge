@@ -155,9 +155,9 @@ OBSERVABLE_TEST_PORT=25589 OBSERVABLE_TEST_CLIENT=1.21.4 node emulate.cjs --smok
 
 Включите `agent.enabled` в конфиге ObservableBridge. Bridge по умолчанию использует
 проверенный кэш в `plugins/ObservableBridge/agent/` и при необходимости
-скачивает JAR из GitHub Releases. Для скачивания из
-[приватного репозитория агента](https://github.com/Van1llaLand/ObservableAgent)
-задайте `OBSERVABLE_AGENT_GITHUB_TOKEN` с правом Contents: read.
+скачивает JAR из [GitHub Releases](https://github.com/Van1llaLand/ObservableAgent/releases).
+Если доступ к релизу ограничен, задайте `OBSERVABLE_AGENT_GITHUB_TOKEN`
+с правом Contents: read.
 
 Чтобы использовать локальный JAR, поместите его в каталог плагина и укажите
 путь в `agent.local-jar`. Относительный путь считается от каталога
