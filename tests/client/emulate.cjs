@@ -114,7 +114,7 @@ async function smoke() {
   assert.equal(guest.signals.at(-1).data[0],1);
   admin.cl.chat('/observable allow ObsGuest');
   await until(()=>admin.chat.some(s=>s.includes('Allowed ObsGuest')),'allow command');
-  request(guest.cl,'RequestAvailability');
+  await wait(170); request(guest.cl,'RequestAvailability');
   await until(()=>guest.signals.filter(x=>x.type==='Availability').length===3,'allowlist eligibility');
   assert.equal(guest.signals.at(-1).data[0],0);
   guest.cl.chat('/observable config'); await wait(220);
