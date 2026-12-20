@@ -81,6 +81,19 @@ profiler:
 Observable 5.4.4, включая транспортную обёртку, разбитый Architectury-отчёт,
 передачу ссылки и локальный HTTP mock, который проверяет gzip JSON upload.
 
+Чтобы проверить обмен с текущим ObservableClient, запустите в Bridge `bash test.sh`,
+затем выполните команды ниже. Укажите один абсолютный путь к временной папке
+в обеих копиях репозиториев.
+
+```bash
+# ObservableBridge
+java -cp build/test-classes ru.moonlightproject.dev.ObservableClientFixture /tmp/observable-fixture
+# ObservableClient
+./gradlew test -PobservableWireFixture=/tmp/observable-fixture
+# ObservableBridge
+java -cp build/test-classes ru.moonlightproject.dev.ObservableClientFixture /tmp/observable-fixture --verify
+```
+
 ## Проверка с эмуляцией клиента
 
 `tests/client/emulate.cjs` подключает два клиента Minecraft 1.21.1 и 1.21.4 к
