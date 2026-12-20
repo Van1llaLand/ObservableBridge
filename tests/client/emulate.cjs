@@ -71,6 +71,8 @@ const step = (s)=>console.log('PASS',s);
   step('Minecraft 1.21.4 and 1.21.1 login');
   admin.cl.chat('/gamemode creative');
   admin.cl.chat('/tp @s 0 -59 0');
+  admin.cl.chat('/setblock ~1 ~ ~ minecraft:air');
+  await wait(100);
   admin.cl.chat('/setblock ~1 ~ ~ minecraft:hopper');
   admin.cl.chat('/summon minecraft:villager ~2 ~ ~ {PersistenceRequired:1b}');
   await until(()=>admin.chat.some(s=>s.includes('Changed the block') || s.includes('commands.setblock.success')),'spawn hopper');
@@ -140,6 +142,27 @@ const step = (s)=>console.log('PASS',s);
   admin.cl.chat('/observable tp minecraft:overworld entity '+Number(all(other,1)[0]));
   await until(()=>admin.chat.some(s=>s.includes('Teleported to entity')),'entity teleport');
   step('reset, reload, run command, position and entity teleport');
+  const adminTeleportCount=admin.positions.length;
+  for (const [command, label] of [
+    ['/observable tp invalid:world position 0 64 0', 'Unknown or unloaded dimension'],
+    ['/observable tp minecraft:overworld position NaN 64 0', 'Coordinates must be finite'],
+    ['/observable tp minecraft:overworld position 0 400 0', 'outside this dimension'],
+    ['/observable tp minecraft:overworld entity -1', 'Entity id must be a non-negative'],
+    ['/observable tp minecraft:overworld entity 2147483647', 'was not found'],
+  ]) {
+    admin.cl.chat(command);
+    await until(()=>admin.chat.some(message=>message.includes(label)),label);
+  }
+  assert.equal(admin.positions.length,adminTeleportCount);
+  admin.cl.chat('/observable allow ObsGuest');
+  await until(()=>admin.chat.filter(s=>s.includes('Allowed ObsGuest')).length>=2,'guest allowed to profile again');
+  const guestTeleportCount=guest.positions.length;
+  const guestMessages=guest.chat.length;
+  guest.cl.chat('/observable tp minecraft:overworld position 3 80 4');
+  await until(()=>guest.chat.length>guestMessages,'guest denied teleport');
+  assert.equal(guest.positions.length,guestTeleportCount);
+  assert(!guest.chat.slice(guestMessages).some(message=>message.includes('Teleported to')));
+  step('teleport validates dimension, coordinates and entity; profile access does not grant teleport');
   // Disconnect the active owner. The next observer receives inactive without private data.
   await wait(170);start(admin.cl,10,false);
   await until(()=>admin.signals.filter(x=>x.type==='ProfilingStarted').length>=4,'start before disconnect');
