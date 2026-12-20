@@ -188,7 +188,7 @@ final class Measurements {
                 StackTraceElement[] stack = entry.getKey().getStackTrace();
                 if (stack.length == 0) continue;
                 this.serverTraces.add(stack);
-                if (this.trackedTraceKeys.contains(frame.key())) {
+                if (entry.getValue().current == frame && this.trackedTraceKeys.contains(frame.key())) {
                     this.traces.computeIfAbsent(frame.key(), ignored -> new TraceNode()).add(stack);
                 }
             }
