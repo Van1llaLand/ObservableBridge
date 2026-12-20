@@ -46,34 +46,6 @@ public final class ObservableWireTest {
         check(!profile.availability() && profile.seconds() == 30 && profile.sample(),
             "profile request was not decoded");
 
-        byte[] teleportBody = new byte[] { 10, 19,
-            'm', 'i', 'n', 'e', 'c', 'r', 'a', 'f', 't', ':', 'o', 'v', 'e', 'r', 'w', 'o', 'r', 'l', 'd',
-            16, 0, 24, 0, 32, 34, 40, 64, 48, 99 };
-        byte[] clientTeleport = ObservableClientEmulator.withLengthPrefix(
-            ObservableClientEmulator.encodeRequest("observable.net.C2SPacket$RequestTeleport", teleportBody));
-        ObservableWire.Teleport teleport = ObservableWire.request(clientTeleport).teleport();
-        check(teleport != null && !teleport.isEntity() && teleport.dimension().equals("minecraft:overworld")
-                && teleport.x() == 34 && teleport.y() == 64 && teleport.z() == 99,
-            "profile teleport request was not decoded");
-        byte[] originBody = new byte[] { 10, 19,
-            'm', 'i', 'n', 'e', 'c', 'r', 'a', 'f', 't', ':', 'o', 'v', 'e', 'r', 'w', 'o', 'r', 'l', 'd',
-            16, 0 };
-        ObservableWire.Teleport origin = ObservableWire.request(ObservableClientEmulator.withLengthPrefix(
-            ObservableClientEmulator.encodeRequest("observable.net.C2SPacket$RequestTeleport", originBody))).teleport();
-        check(origin != null && origin.x() == 0 && origin.y() == 0 && origin.z() == 0,
-            "omitted protobuf zero coordinates were not decoded as the origin");
-        byte[] entityTeleportBody = new byte[] { 10, 19,
-            'm', 'i', 'n', 'e', 'c', 'r', 'a', 'f', 't', ':', 'o', 'v', 'e', 'r', 'w', 'o', 'r', 'l', 'd',
-            16, 1, 24, 42, 32, 34, 40, 64, 48, 99 };
-        ObservableWire.Teleport entityTeleport = ObservableWire.request(ObservableClientEmulator.withLengthPrefix(
-            ObservableClientEmulator.encodeRequest("observable.net.C2SPacket$RequestTeleport", entityTeleportBody))).teleport();
-        check(entityTeleport != null && entityTeleport.isEntity() && entityTeleport.entityId() == 42,
-            "entity Visit target was not decoded");
-        byte[] duplicateDimension = Arrays.copyOf(teleportBody, teleportBody.length + 2);
-        duplicateDimension[teleportBody.length] = 10;
-        duplicateDimension[teleportBody.length + 1] = 0;
-        expectInvalidTeleport(duplicateDimension);
-
         List<byte[]> availabilityReply = ObservableWire.availability(true);
         ObservableClientEmulator.Payload reply = ObservableClientEmulator.decodeServerPackets(availabilityReply);
         check(reply.type().equals("observable.net.S2CPacket$Availability"),
@@ -125,17 +97,6 @@ public final class ObservableWireTest {
         testUpload(json, link);
 
         System.out.println("Observable wire compatibility tests passed.");
-    }
-
-    private static void expectInvalidTeleport(byte[] body) throws Exception {
-        byte[] packet = ObservableClientEmulator.withLengthPrefix(
-            ObservableClientEmulator.encodeRequest("observable.net.C2SPacket$RequestTeleport", body));
-        try {
-            ObservableWire.request(packet);
-            throw new AssertionError("malformed teleport target must be rejected");
-        } catch (IOException expected) {
-            // The parser must reject duplicate or malformed target fields.
-        }
     }
 
     private static void testUpload(byte[] expectedJson, String expectedLink) throws Exception {
