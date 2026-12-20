@@ -4,8 +4,10 @@ import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.JarFile;
 import org.bukkit.World;
@@ -13,6 +15,13 @@ import org.bukkit.entity.Entity;
 
 final class AgentTickBackend implements TickBackend {
     private static final String PACKAGE = "ru.moonlightproject.dev.agent.";
+    private static final String FLUID_STATE = "net.minecraft.world.level.material.FluidState";
+    private static final ClassValue<ConcurrentHashMap<String, Method>> ACCESSORS = new ClassValue<>() {
+        @Override
+        protected ConcurrentHashMap<String, Method> computeValue(Class<?> type) {
+            return new ConcurrentHashMap<>();
+        }
+    };
     private static final MethodType BEGIN = MethodType.methodType(Object.class, String.class, Object.class, Object.class, Object.class);
     private static final MethodType END = MethodType.methodType(void.class, Object.class, long.class);
     private final MethodHandle register;
@@ -97,6 +106,7 @@ final class AgentTickBackend implements TickBackend {
 
     private static final class Callbacks {
         private final Measurements measurements;
+        private final ConcurrentHashMap<Object, String> typeNames = new ConcurrentHashMap<>();
 
         Callbacks(Measurements measurements) {
             this.measurements = measurements;
@@ -115,7 +125,7 @@ final class AgentTickBackend implements TickBackend {
                 int x = (int) invoke(position, "getX");
                 int y = (int) invoke(position, "getY");
                 int z = (int) invoke(position, "getZ");
-                String name = world.getBlockAt(x, y, z).getType().getKey().toString();
+                String name = this.typeName(kind, subject);
                 context = new Context(world, x, y, z, name, -1, null);
             }
             this.measurements.onTickStart(context.world, context.x, context.y, context.z, context.type,
@@ -129,8 +139,29 @@ final class AgentTickBackend implements TickBackend {
                 context.id, context.uuid, nanos);
         }
 
-        private static Object invoke(Object receiver, String method) throws ReflectiveOperationException {
-            return receiver.getClass().getMethod(method).invoke(receiver);
+        private String typeName(String kind, Object subject) throws ReflectiveOperationException {
+            // The tick target is authoritative, including fluid ticks inside waterlogged blocks.
+            // Bukkit's legacy plugin compatibility layer may remap Material return values.
+            boolean usesType = kind.equals("BLOCK_ENTITY") || kind.equals("SCHEDULED_FLUID")
+                || subject.getClass().getName().equals(FLUID_STATE);
+            Object holder = usesType ? invoke(invoke(subject, "getType"), "builtInRegistryHolder")
+                : invoke(subject, "typeHolder");
+            String cached = this.typeNames.get(holder);
+            if (cached != null) return cached;
+            String name = invoke(invoke(holder, "key"), "identifier").toString();
+            this.typeNames.putIfAbsent(holder, name);
+            return name;
+        }
+
+        private static Object invoke(Object receiver, String methodName) throws ReflectiveOperationException {
+            Class<?> type = receiver.getClass();
+            var accessors = ACCESSORS.get(type);
+            Method method = accessors.get(methodName);
+            if (method == null) {
+                method = type.getMethod(methodName);
+                accessors.putIfAbsent(methodName, method);
+            }
+            return method.invoke(receiver);
         }
     }
 }
