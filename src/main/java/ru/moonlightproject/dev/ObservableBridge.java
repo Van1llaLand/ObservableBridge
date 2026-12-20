@@ -5,6 +5,7 @@ import java.lang.management.ManagementFactory;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -21,6 +22,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.plugin.IllegalPluginAccessException;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
 
@@ -29,7 +31,12 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
     private static final String ADMIN_PERMISSION = "observablebridge.admin";
     private static final String DEFAULT_UPLOAD_URL = "";
 
+    private static final long RECENT_PROFILE_TTL_MILLIS = 5 * 60_000L;
+    private static final long MIN_TELEPORT_INTERVAL_NANOS = 500_000_000L;
+
     private final Map<UUID, Long> lastRequest = new HashMap<>();
+    private final Map<UUID, Long> lastTeleportRequest = new HashMap<>();
+    private final Map<UUID, RecentProfile> recentProfiles = new HashMap<>();
     private volatile TickBackend profilers;
     private BukkitTask agentLoadTask;
     private Session session;
@@ -47,6 +54,8 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
 
     private record Session(UUID owner, Measurements measurements, Runnable registration,
                            int startTick, long startMillis) {}
+    private record ProfileTarget(String dimension, boolean entity, int entityId, int x, int y, int z) {}
+    private record RecentProfile(long createdMillis, java.util.Set<ProfileTarget> targets) {}
 
     @Override
     public void onEnable() {
@@ -117,6 +126,8 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
         Bukkit.getMessenger().unregisterIncomingPluginChannel(this);
         Bukkit.getMessenger().unregisterOutgoingPluginChannel(this);
         this.lastRequest.clear();
+        this.lastTeleportRequest.clear();
+        this.recentProfiles.clear();
         this.exporting = false;
     }
 
@@ -142,6 +153,9 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
         Long last = this.lastRequest.get(owner);
         if (last != null && now - last < 100_000_000L) {
             this.diagnostic("Dropped request by the per-player rate limit.");
+            if (ObservableWire.isTeleportRequest(payload)) {
+                player.sendMessage("Observable teleport request rejected: please wait before sending another request.");
+            }
             return;
         }
         this.lastRequest.put(owner, now);
@@ -149,21 +163,44 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
         try {
             var request = ObservableWire.request(payload);
             boolean permitted = this.profileAllowed(player);
-            this.diagnostic("Decoded " + (request.availability() ? "availability" : "profile")
-                + " request; permitted: " + permitted + "; stack sampling: " + request.sample() + ".");
+            String requestType = request.availability() ? "availability"
+                : request.teleport() != null ? "teleport" : "profile";
+            this.diagnostic("Decoded " + requestType + " request; permitted: " + permitted
+                + "; stack sampling: " + request.sample() + ".");
             if (request.availability()) {
                 this.send(player, ObservableWire.availability(permitted));
                 this.diagnostic("Sent availability response; permitted: " + permitted + ".");
                 return;
             }
             if (!permitted) {
-                this.send(player, ObservableWire.availability(false));
-                this.diagnostic("Sent permission-denied availability response.");
+                if (request.teleport() == null) this.send(player, ObservableWire.availability(false));
+                else player.sendMessage("Observable teleport rejected: you do not have permission to profile.");
+                this.diagnostic("Rejected request from player without profile access.");
+                return;
+            }
+            if (request.teleport() != null) {
+                Long lastTeleport = this.lastTeleportRequest.get(owner);
+                if (lastTeleport != null && now - lastTeleport < MIN_TELEPORT_INTERVAL_NANOS) {
+                    player.sendMessage("Observable teleport rejected: please wait before sending another request.");
+                    this.diagnostic("Dropped profile-teleport request by the per-player teleport rate limit.");
+                    return;
+                }
+                this.lastTeleportRequest.put(owner, now);
+                try {
+                    this.teleportFromProfile(player, request.teleport());
+                } catch (RuntimeException failure) {
+                    player.sendMessage("Observable teleport failed: " + this.failureReason(failure));
+                    this.getLogger().warning("Profile teleport failed for " + player.getUniqueId() + ": "
+                        + this.failureReason(failure));
+                }
                 return;
             }
             this.startProfile(player, request.seconds(), request.sample());
         } catch (IOException malformed) {
             this.diagnostic("Rejected malformed request (" + payload.length + " bytes): " + malformed.getMessage());
+            if (ObservableWire.isTeleportRequest(payload)) {
+                player.sendMessage("Observable teleport rejected: invalid request data (" + malformed.getMessage() + ").");
+            }
         }
     }
 
@@ -413,6 +450,71 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
         }
     }
 
+    private void teleportFromProfile(Player player, ObservableWire.Teleport target) {
+        RecentProfile recent = this.recentProfiles.get(player.getUniqueId());
+        long now = System.currentTimeMillis();
+        if (recent == null || now - recent.createdMillis() < 0 || now - recent.createdMillis() > RECENT_PROFILE_TTL_MILLIS) {
+            this.recentProfiles.remove(player.getUniqueId());
+            player.sendMessage("Run a fresh profile before teleporting to a result.");
+            return;
+        }
+        ProfileTarget authorized = new ProfileTarget(target.dimension(), target.isEntity(), target.entityId(),
+            target.x(), target.y(), target.z());
+        if (!recent.targets().contains(authorized)) {
+            player.sendMessage("That location is not part of your latest Observable profile.");
+            this.diagnostic("Rejected teleport target not present in the player's latest profile.");
+            return;
+        }
+
+        World world = null;
+        for (World candidate : Bukkit.getWorlds()) {
+            if (candidate.getKey().toString().equals(target.dimension())) {
+                world = candidate;
+                break;
+            }
+        }
+        if (world == null) {
+            player.sendMessage("Observable teleport rejected: dimension is not loaded (" + target.dimension() + ").");
+            return;
+        }
+        if (target.isEntity()) {
+            for (Entity entity : world.getEntities()) {
+                if (entity.getEntityId() != target.entityId()) continue;
+                if (entity instanceof Player hidden && !player.canSee(hidden)) {
+                    player.sendMessage("Observable teleport rejected: the profiled player is hidden from you.");
+                    return;
+                }
+                try {
+                    player.teleportAsync(entity.getLocation()).whenComplete((success, error) ->
+                        this.teleportFeedback(player, "Teleported to the selected profile entity.", success, error));
+                } catch (RuntimeException failure) {
+                    player.sendMessage("Observable teleport failed: " + this.failureReason(failure));
+                }
+                return;
+            }
+            player.sendMessage("Observable teleport rejected: the selected entity is no longer available in " + target.dimension() + ".");
+            return;
+        }
+
+        int y = target.y() + 1;
+        if (y < world.getMinHeight() || y >= world.getMaxHeight()) {
+            player.sendMessage("Observable teleport rejected: the profile position is outside this world's build height.");
+            return;
+        }
+        Location destination = new Location(world, target.x() + 0.5, y, target.z() + 0.5,
+            player.getLocation().getYaw(), player.getLocation().getPitch());
+        if (!world.getWorldBorder().isInside(destination)) {
+            player.sendMessage("Observable teleport rejected: the profile position is outside this world's border.");
+            return;
+        }
+        try {
+            player.teleportAsync(destination).whenComplete((success, error) ->
+                this.teleportFeedback(player, "Teleported to the selected profile position.", success, error));
+        } catch (RuntimeException failure) {
+            player.sendMessage("Observable teleport failed: " + this.failureReason(failure));
+        }
+    }
+
     private void teleportCommand(CommandSender sender, String[] args) {
         if (!(sender instanceof Player player)) {
             sender.sendMessage("This subcommand can only be used by a player.");
@@ -474,12 +576,27 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
         sender.sendMessage("   or: /observable tp <dimension> entity <id>");
     }
 
+    private String failureReason(Throwable failure) {
+        String message = failure.getMessage();
+        return message == null || message.isBlank() ? failure.getClass().getSimpleName() : message;
+    }
+
     private void teleportFeedback(Player player, String successMessage, Boolean success, Throwable error) {
-        if (this.isEnabled()) Bukkit.getScheduler().runTask(this, () -> {
-            if (player.isOnline()) {
-                player.sendMessage(error == null && Boolean.TRUE.equals(success) ? successMessage : "Teleport cancelled or failed.");
-            }
-        });
+        if (!this.isEnabled()) return;
+        try {
+            Bukkit.getScheduler().runTask(this, () -> {
+                if (!player.isOnline()) return;
+                if (error != null) {
+                    player.sendMessage("Observable teleport failed: " + this.failureReason(error));
+                } else if (Boolean.TRUE.equals(success)) {
+                    player.sendMessage(successMessage);
+                } else {
+                    player.sendMessage("Observable teleport failed: the server cancelled or denied the teleport.");
+                }
+            });
+        } catch (IllegalPluginAccessException disabledDuringCallback) {
+            this.getLogger().fine("Teleport completed while the plugin was shutting down.");
+        }
     }
 
     private static int parseInt(String value, int minimum, int maximum) {
@@ -573,6 +690,12 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
                 }
                 completed.measurements().stopSampling();
                 Measurements.Snapshot snapshot = completed.measurements().snapshot();
+                java.util.Set<ProfileTarget> visitTargets = new HashSet<>();
+                for (ObservableWire.Row row : snapshot.rows()) {
+                    boolean entity = row.entityId() >= 0;
+                    visitTargets.add(new ProfileTarget(row.world(), entity, entity ? row.entityId() : 0, row.x(), row.y(), row.z()));
+                }
+                java.util.Set<ProfileTarget> safeVisitTargets = java.util.Set.copyOf(visitTargets);
                 if (snapshot.trackingTruncated()) {
                     this.getLogger().warning("Profiler reached max-tracked-entries; some entries were not tracked.");
                 }
@@ -594,7 +717,11 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
                     this.exporting = false;
                     Player recipient = Bukkit.getPlayer(completed.owner());
                     this.sendInactive();
-                    if (recipient == owner && this.allowed(recipient)) this.send(recipient, reply);
+                    if (recipient == owner && this.allowed(recipient)) {
+                        this.recentProfiles.clear();
+                        this.recentProfiles.put(completed.owner(), new RecentProfile(System.currentTimeMillis(), safeVisitTargets));
+                        this.send(recipient, reply);
+                    }
                 });
             } catch (IOException | RuntimeException error) {
                 completed.measurements().stopSampling();
@@ -676,6 +803,8 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
     public void onQuit(PlayerQuitEvent event) {
         UUID owner = event.getPlayer().getUniqueId();
         this.lastRequest.remove(owner);
+        this.lastTeleportRequest.remove(owner);
+        this.recentProfiles.remove(owner);
         if (this.session != null && this.session.owner().equals(owner)) {
             this.cancel();
             this.sendInactive();

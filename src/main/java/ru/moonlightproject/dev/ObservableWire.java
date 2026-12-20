@@ -20,7 +20,8 @@ final class ObservableWire {
     private static final String S2C = "observable.net.S2CPacket$";
     private static final int PART_BYTES = 30_000;
 
-    record Request(boolean availability, int seconds, boolean sample) {}
+    record Request(boolean availability, int seconds, boolean sample, Teleport teleport) {}
+    record Teleport(String dimension, boolean isEntity, int entityId, int x, int y, int z) {}
     record Trace(String className, String methodName, List<Trace> children, int count) {
         static Trace empty() {
             return new Trace("", "", List.of(), 0);
@@ -41,7 +42,10 @@ final class ObservableWire {
         Reader envelope = unwrapByteArray(packet);
         int nameLength = envelope.length(100);
         String name = new String(envelope.bytes(nameLength), StandardCharsets.UTF_8);
-        if (!name.equals(C2S + "RequestAvailability") && !name.equals(C2S + "InitTPSProfile")) {
+        boolean availability = name.equals(C2S + "RequestAvailability");
+        boolean profile = name.equals(C2S + "InitTPSProfile");
+        boolean teleport = name.equals(C2S + "RequestTeleport");
+        if (!availability && !profile && !teleport) {
             String safeName = name.replaceAll("[^A-Za-z0-9_.$]", "?");
             throw new IOException("Unknown Observable request type (remaining=" + envelope.remaining()
                 + "): " + safeName);
@@ -50,13 +54,15 @@ final class ObservableWire {
         if (envelope.remaining() != 0) throw new IOException("Trailing request bytes");
         byte[] payload;
         try (GZIPInputStream input = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
-            payload = input.readNBytes(65);
+            payload = input.readNBytes(teleport ? 513 : 65);
         }
-        if (payload.length > 64) throw new IOException("Oversized inflated request");
-        if (name.equals(C2S + "RequestAvailability")) {
+        if (payload.length > (teleport ? 512 : 64)) throw new IOException("Oversized inflated request");
+        if (availability) {
             if (payload.length != 0) throw new IOException("Unexpected availability body");
-            return new Request(true, 0, false);
+            return new Request(true, 0, false, null);
         }
+        if (teleport) return new Request(false, 0, false, parseTeleport(payload));
+
         Reader reader = new Reader(payload);
         int seconds = 0;
         boolean sample = false;
@@ -72,7 +78,70 @@ final class ObservableWire {
             }
         }
         if (seconds == 0) throw new IOException("Missing duration");
-        return new Request(false, seconds, sample);
+        return new Request(false, seconds, sample, null);
+    }
+
+    static boolean isTeleportRequest(byte[] packet) {
+        try {
+            Reader envelope = unwrapByteArray(packet);
+            int nameLength = envelope.length(100);
+            return new String(envelope.bytes(nameLength), StandardCharsets.UTF_8)
+                .equals(C2S + "RequestTeleport");
+        } catch (IOException malformed) {
+            return false;
+        }
+    }
+
+    private static Teleport parseTeleport(byte[] payload) throws IOException {
+        Reader reader = new Reader(payload);
+        String dimension = null;
+        Boolean isEntity = null;
+        int entityId = 0;
+        int x = 0;
+        int y = 0;
+        int z = 0;
+        boolean hasEntityId = false;
+        boolean hasX = false;
+        boolean hasY = false;
+        boolean hasZ = false;
+        while (reader.remaining() > 0) {
+            long tag = reader.varint();
+            if (tag == 0) throw new IOException("Invalid teleport field");
+            int field = (int) (tag >>> 3);
+            int wireType = (int) (tag & 7);
+            switch (field) {
+                case 1 -> {
+                    if (wireType != 2 || dimension != null) throw new IOException("Invalid duplicate teleport dimension field");
+                    dimension = new String(reader.bytes(reader.length(100)), StandardCharsets.UTF_8);
+                }
+                case 2 -> {
+                    if (wireType != 0 || isEntity != null) throw new IOException("Invalid duplicate teleport target field");
+                    long value = reader.varint();
+                    if (value != 0 && value != 1) throw new IOException("Invalid teleport target kind");
+                    isEntity = value != 0;
+                }
+                case 3, 4, 5, 6 -> {
+                    if (wireType != 0) throw new IOException("Invalid teleport coordinate field");
+                    if ((field == 3 && hasEntityId) || (field == 4 && hasX) || (field == 5 && hasY) || (field == 6 && hasZ)) {
+                        throw new IOException("Duplicate teleport coordinate field");
+                    }
+                    long value = reader.varint();
+                    if (value < -30_000_000L || value > 30_000_000L) throw new IOException("Teleport target out of range");
+                    if (field == 3) { entityId = (int) value; hasEntityId = true; }
+                    if (field == 4) { x = (int) value; hasX = true; }
+                    if (field == 5) { y = (int) value; hasY = true; }
+                    if (field == 6) { z = (int) value; hasZ = true; }
+                }
+                default -> reader.skip(wireType);
+            }
+        }
+        if (dimension == null || dimension.isBlank() || isEntity == null || !dimension.matches("[a-z0-9_.-]+:[a-z0-9_./-]+")) {
+            throw new IOException("Missing or invalid teleport target");
+        }
+        // Protobuf omits scalar fields whose value is zero; absent coordinates therefore mean zero.
+        if (isEntity && (!hasEntityId || entityId <= 0)) throw new IOException("Invalid entity id");
+        if (!isEntity && hasEntityId && entityId != 0) throw new IOException("Block teleport cannot include an entity id");
+        return new Teleport(dimension, isEntity, entityId, x, y, z);
     }
 
     private static Reader unwrapByteArray(byte[] packet) throws IOException {
@@ -347,6 +416,18 @@ final class ObservableWire {
             long length = this.varint();
             if (length < 0 || length > max || length > this.remaining()) throw new IOException("Invalid payload length");
             return (int) length;
+        }
+
+        void skip(int wireType) throws IOException {
+            int count = switch (wireType) {
+                case 0 -> { this.varint(); yield 0; }
+                case 1 -> 8;
+                case 2 -> this.length(this.remaining());
+                case 5 -> 4;
+                default -> throw new IOException("Invalid protobuf wire type");
+            };
+            if (count > this.remaining()) throw new IOException("Truncated protobuf field");
+            this.offset += count;
         }
 
         byte[] bytes(int size) {
