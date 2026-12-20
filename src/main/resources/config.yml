@@ -21,9 +21,11 @@ diagnostics:
   include-jvm-args: false
 
 agent:
-  # Used if the ExoLeaf tick profiler API is unavailable.
+  # The native ExoLeaf profiler is preferred when available.
   enabled: false
   prefer-native: true
   version: v0.1.0
-  # Pin the SHA-256 from the release. The GitHub token is read from the process environment.
+  # An empty path uses the release cache and GitHub Releases. Relative paths start in this plugin folder.
+  local-jar: ""
+  # Pin the SHA-256 of the selected JAR.
   sha256: 'ccff3e3a5438ce7f4773d26c0b54314f14875d028094e27af119df76712e9fa4'

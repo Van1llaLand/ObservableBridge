@@ -153,16 +153,32 @@ OBSERVABLE_TEST_PORT=25589 OBSERVABLE_TEST_CLIENT=1.21.4 node emulate.cjs --smok
 версии сервера. Если динамическая загрузка агентов отключена в HotSpot, разрешите её
 параметром `-XX:+EnableDynamicAgentLoading`.
 
-Задайте `OBSERVABLE_AGENT_GITHUB_TOKEN` как секрет окружения с правом Contents: read
-к [приватному репозиторию агента](https://github.com/Van1llaLand/ObservableAgent).
-В конфиге ObservableBridge включите `agent.enabled`. Версия и SHA-256 по умолчанию
-закреплены за релизом агента 0.1.0. Для другой сборки укажите её версию и контрольную сумму. Сборку из исходников
-можно поместить в локальный кэш с именем, соответствующим версии. На серверах
-с изолированным загрузчиком классов требуется JAR с `observable-bootstrap.jar`
-внутри. Bridge проверяет это до подключения к JVM.
+Включите `agent.enabled` в конфиге ObservableBridge. Bridge по умолчанию использует
+проверенный кэш в `plugins/ObservableBridge/agent/` и при необходимости
+скачивает JAR из GitHub Releases. Для скачивания из
+[приватного репозитория агента](https://github.com/Van1llaLand/ObservableAgent)
+задайте `OBSERVABLE_AGENT_GITHUB_TOKEN` с правом Contents: read.
 
-Плагин асинхронно скачивает и проверяет JAR, затем запускает Attach из той же JDK.
-Последующие запуски используют проверенный локальный файл из `plugins/ObservableBridge/agent/`.
-После сообщения `Using the Observable Java Agent` доступны обычные команды и клиент
-Observable. При ошибке загрузки профилирование остаётся недоступным до устранения причины.
-Для замены версии уже загруженного агента требуется перезапуск JVM.
+Чтобы использовать локальный JAR, поместите его в каталог плагина и укажите
+путь в `agent.local-jar`. Относительный путь считается от каталога
+`plugins/ObservableBridge/`. Поддерживаются и абсолютные пути.
+
+```yaml
+agent:
+  enabled: true
+  prefer-native: false
+  version: v0.1.0
+  local-jar: "observable-agent-0.1.0.jar"
+  sha256: "ccff3e3a5438ce7f4773d26c0b54314f14875d028094e27af119df76712e9fa4"
+```
+
+Этот пример использует контрольную сумму текущего официального JAR 0.1.0.
+Для своей сборки укажите её версию и SHA-256. Bridge проверяет файл и версию
+перед запуском Attach. Если локальный файл отсутствует или проверка не
+проходит, Bridge выводит причину в журнале. Сетевые запросы в этом режиме
+не выполняются.
+
+На серверах с изолированным загрузчиком классов требуется JAR с
+`observable-bootstrap.jar` внутри. Bridge проверяет это до подключения к JVM.
+После сообщения `Using the Observable Java Agent` доступны обычные команды и
+клиент Observable. Для замены уже загруженного JAR перезапустите JVM.

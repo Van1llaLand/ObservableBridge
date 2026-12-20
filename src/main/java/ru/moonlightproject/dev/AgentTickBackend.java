@@ -28,9 +28,10 @@ final class AgentTickBackend implements TickBackend {
 
     private record Context(World world, int x, int y, int z, String type, int id, UUID uuid) {}
 
-    static TickBackend load(Path dataDirectory, String version, String sha256, ClassLoader serverLoader)
+    static TickBackend load(Path dataDirectory, String version, String sha256, String localJar,
+                            ClassLoader serverLoader)
             throws IOException, ReflectiveOperationException, InterruptedException {
-        Path jar = AgentDownload.locate(dataDirectory, version, sha256);
+        Path jar = AgentDownload.locate(dataDirectory, version, sha256, localJar);
         ClassLoader system = ClassLoader.getSystemClassLoader();
         Class<?> agent;
         Class<?> hooks;

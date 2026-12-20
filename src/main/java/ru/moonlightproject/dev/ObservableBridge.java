@@ -95,13 +95,15 @@ public final class ObservableBridge extends JavaPlugin implements Listener, Comm
 
         String version = this.getConfig().getString("agent.version");
         String checksum = this.getConfig().getString("agent.sha256");
+        String localJar = this.getConfig().getString("agent.local-jar", "");
         ClassLoader serverLoader = this.getServer().getClass().getClassLoader();
         this.agentLoadTask = Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
             try {
-                var backend = AgentTickBackend.load(this.getDataFolder().toPath(), version, checksum, serverLoader);
+                var backend = AgentTickBackend.load(this.getDataFolder().toPath(), version, checksum, localJar, serverLoader);
                 if (this.isEnabled()) {
                     this.profilers = backend;
-                    this.getLogger().info("Using the Observable Java Agent.");
+                    this.getLogger().info(localJar.isBlank() ? "Using the Observable Java Agent."
+                        : "Using the Observable Java Agent from a local JAR.");
                 }
             } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError failure) {
                 this.getLogger().warning("Observable Java Agent could not start: " + failure.getMessage());

@@ -18,6 +18,8 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Set;
+import java.util.jar.Attributes;
+import java.util.jar.JarFile;
 
 final class AgentDownload {
     private static final String RELEASE_API = "https://api.github.com/repos/Van1llaLand/ObservableAgent";
@@ -26,20 +28,36 @@ final class AgentDownload {
 
     private AgentDownload() {}
 
-    static Path locate(Path dataDirectory, String version, String checksum) throws IOException, InterruptedException {
+    static Path locate(Path dataDirectory, String version, String checksum, String localJar)
+            throws IOException, InterruptedException {
         if (version == null || !version.matches("v[0-9]+\\.[0-9]+\\.[0-9]+") ||
                 checksum == null || !checksum.matches("(?i)[0-9a-f]{64}")) {
-            throw new IOException("Set a release version and its pinned SHA-256 in the agent config");
+            throw new IOException("Set the agent version and its SHA-256 in the agent config");
         }
         byte[] expected = HexFormat.of().parseHex(checksum);
+        if (localJar != null && !localJar.isBlank()) {
+            Path jar = dataDirectory.resolve(localJar).toAbsolutePath().normalize();
+            if (!Files.isRegularFile(jar)) throw new IOException("Local Observable Agent JAR does not exist: " + jar);
+            if (!matches(jar, expected)) {
+                throw new IOException("Local Observable Agent JAR exceeds the size limit or has a SHA-256 mismatch");
+            }
+            try (JarFile archive = new JarFile(jar.toFile())) {
+                var manifest = archive.getManifest();
+                Attributes attributes = manifest == null ? new Attributes() : manifest.getMainAttributes();
+                if (!"ru.moonlightproject.dev.agent.ObservableAgent".equals(attributes.getValue("Agent-Class"))) {
+                    throw new IOException("Local JAR is not an Observable Agent");
+                }
+                if (!version.substring(1).equals(attributes.getValue(Attributes.Name.IMPLEMENTATION_VERSION))) {
+                    throw new IOException("Local Observable Agent JAR does not match agent.version");
+                }
+            }
+            return jar;
+        }
         String filename = "observable-agent-" + version.substring(1) + ".jar";
         Path cache = dataDirectory.resolve("agent").toAbsolutePath();
         Files.createDirectories(cache);
         Path jar = cache.resolve(filename);
-        if (Files.isRegularFile(jar) && Files.size(jar) <= MAX_JAR_BYTES
-                && MessageDigest.isEqual(expected, hash(Files.readAllBytes(jar)))) {
-            return jar;
-        }
+        if (Files.isRegularFile(jar) && matches(jar, expected)) return jar;
 
         String token = System.getenv("OBSERVABLE_AGENT_GITHUB_TOKEN");
         try (HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8)).build()) {
@@ -109,6 +127,13 @@ final class AgentDownload {
             byte[] bytes = input.readNBytes(limit + 1);
             if (bytes.length > limit) throw new IOException("Observable Agent response exceeds the size limit");
             return bytes;
+        }
+    }
+
+    private static boolean matches(Path jar, byte[] expected) throws IOException {
+        try (InputStream input = Files.newInputStream(jar)) {
+            byte[] bytes = input.readNBytes(MAX_JAR_BYTES + 1);
+            return bytes.length <= MAX_JAR_BYTES && MessageDigest.isEqual(expected, hash(bytes));
         }
     }
 
