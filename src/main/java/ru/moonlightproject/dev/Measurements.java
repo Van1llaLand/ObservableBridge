@@ -50,13 +50,15 @@ final class Measurements {
 
     void onTickStart(World world, int x, int y, int z, String type, int entityId,
                             UUID entityUuid) {
-        if (this.activeThreads == null || !this.enterCallback()) return;
+        if (!this.enterCallback()) return;
         try {
             Thread thread = Thread.currentThread();
-            ThreadState state = this.activeThreads.computeIfAbsent(thread, ignored -> new ThreadState());
-            TraceKey key = new TraceKey(world.getKey().toString(), entityUuid == null ? x : 0,
-                entityUuid == null ? y : 0, entityUuid == null ? z : 0, entityUuid);
-            state.current = new Frame(key, state.current);
+            this.collector(thread).tickTime.begin();
+            if (this.activeThreads != null) {
+                ThreadState state = this.activeThreads.computeIfAbsent(thread, ignored -> new ThreadState());
+                TraceKey key = TraceKey.forTarget(world.getKey().toString(), x, y, z, entityUuid, type);
+                state.current = new Frame(key, state.current);
+            }
         } finally {
             this.inFlight.decrementAndGet();
         }
@@ -75,13 +77,10 @@ final class Measurements {
                     if (state.current == null) this.activeThreads.remove(thread, state);
                 }
             }
-            Thread thread = Thread.currentThread();
-            Collector collector = this.threads.get(thread);
-            if (collector == null) {
-                collector = this.threads.computeIfAbsent(thread, ignored -> new Collector());
-            }
+            Collector collector = this.collector(Thread.currentThread());
+            long exclusiveNanos = collector.tickTime.end(nanos);
             Key probe = collector.probe;
-            probe.reset(world, x, y, z, entityUuid);
+            probe.reset(world, x, y, z, entityUuid, type);
             Timing timing = collector.timings.get(probe);
             if (timing == null) {
                 if (this.maxTrackedEntries > 0 && !this.reserveTrackedRow()) {
@@ -89,7 +88,7 @@ final class Measurements {
                     return;
                 }
                 Key stored = new Key();
-                stored.reset(world, x, y, z, entityUuid);
+                stored.reset(world, x, y, z, entityUuid, type);
                 timing = new Timing(world.getKey().toString());
                 collector.timings.put(stored, timing);
             }
@@ -99,11 +98,10 @@ final class Measurements {
             timing.entityId = entityId;
             timing.entityUuid = entityUuid;
             timing.type = type;
-            timing.nanos += nanos;
+            timing.nanos += exclusiveNanos;
             timing.calls++;
             if (this.trackedTraceKeys != null) {
-                this.trackedTraceKeys.add(new TraceKey(timing.world, entityUuid == null ? x : 0,
-                    entityUuid == null ? y : 0, entityUuid == null ? z : 0, entityUuid));
+                this.trackedTraceKeys.add(TraceKey.forTarget(timing.world, x, y, z, entityUuid, type));
             }
         } finally {
             this.inFlight.decrementAndGet();
@@ -131,9 +129,7 @@ final class Measurements {
             top == null ? combined.size() : Math.min(combined.size(), this.maxResultEntries)
         );
         for (Timing timing : combined.values()) {
-            TraceNode trace = this.traces == null ? null : this.traces.get(new TraceKey(timing.world,
-                timing.entityUuid == null ? timing.x : 0, timing.entityUuid == null ? timing.y : 0,
-                timing.entityUuid == null ? timing.z : 0, timing.entityUuid));
+            TraceNode trace = this.traces == null ? null : this.traces.get(TraceKey.forTarget(timing.world, timing.x, timing.y, timing.z, timing.entityUuid, timing.type));
             ObservableWire.Row row = new ObservableWire.Row(timing.world, timing.x, timing.y, timing.z,
                 timing.entityId, timing.type, timing.nanos, timing.calls,
                 trace == null ? ObservableWire.Trace.empty() : trace.toTrace());
@@ -151,6 +147,11 @@ final class Measurements {
         return new Snapshot(result, this.serverTraces == null ? ObservableWire.Trace.empty() : this.serverTraces.toTrace(),
             this.trackingTruncated.get(),
             this.maxResultEntries > 0 && combined.size() > this.maxResultEntries);
+    }
+
+    private Collector collector(Thread thread) {
+        Collector cached = this.threads.get(thread);
+        return cached != null ? cached : this.threads.computeIfAbsent(thread, ignored -> new Collector());
     }
 
     private boolean enterCallback() {
@@ -232,6 +233,7 @@ final class Measurements {
                     boolean resultTruncated) {}
 
     private static final class Collector {
+        final NestedTickTime tickTime = new NestedTickTime();
         final Key probe = new Key();
         final Map<Key, Timing> timings = new HashMap<>();
     }
@@ -242,7 +244,12 @@ final class Measurements {
 
     private record Frame(TraceKey key, Frame parent) {}
 
-    private record TraceKey(String world, int x, int y, int z, UUID entity) {}
+    private record TraceKey(String world, int x, int y, int z, UUID entity, String blockType) {
+        static TraceKey forTarget(String world, int x, int y, int z, UUID entity, String type) {
+            return entity == null ? new TraceKey(world, x, y, z, null, type)
+                : new TraceKey(world, 0, 0, 0, entity, null);
+        }
+    }
 
     private static final class TraceNode {
         String className = "";
@@ -289,18 +296,20 @@ final class Measurements {
     private static final class Key {
         World world;
         UUID entity;
+        String blockType;
         int x;
         int y;
         int z;
         int hash;
 
-        void reset(World world, int x, int y, int z, UUID entity) {
+        void reset(World world, int x, int y, int z, UUID entity, String type) {
             this.world = world;
             this.entity = entity;
+            this.blockType = entity == null ? type : null;
             this.x = x;
             this.y = y;
             this.z = z;
-            this.hash = 31 * System.identityHashCode(world) + (entity == null ? (31 * x + y) * 31 + z : entity.hashCode());
+            this.hash = 31 * System.identityHashCode(world) + (entity == null ? ((31 * x + y) * 31 + z) * 31 + type.hashCode() : entity.hashCode());
         }
 
         @Override public int hashCode() {
@@ -310,7 +319,7 @@ final class Measurements {
         @Override public boolean equals(Object other) {
             if (!(other instanceof Key key) || this.world != key.world) return false;
             if (this.entity != null) return this.entity.equals(key.entity);
-            return key.entity == null && this.x == key.x && this.y == key.y && this.z == key.z;
+            return key.entity == null && this.x == key.x && this.y == key.y && this.z == key.z && this.blockType.equals(key.blockType);
         }
     }
 
