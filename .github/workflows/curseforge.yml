@@ -1,0 +1,82 @@
+name: Publish to CurseForge
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub release tag
+        required: true
+      asset:
+        description: Optional single JAR to retry
+        type: string
+      publish:
+        description: Upload to CurseForge
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: curseforge-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  curseforge:
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      ASSET_FILTER: ${{ inputs.asset }}
+      PUBLISH: ${{ github.event_name == 'release' || inputs.publish }}
+      PROJECT_ID: '1886467'
+    steps:
+      - name: Validate release assets and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9][A-Za-z0-9.+-]*$ ]]
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease,body,url > release.json
+          jq -e '.isDraft == false' release.json >/dev/null
+          release_type=$(jq -r 'if .isPrerelease then "beta" else "release" end' release.json)
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.jar' --pattern SHA256SUMS
+          shopt -s nullglob
+          jars=(*.jar)
+          (( ${#jars[@]} > 0 ))
+
+          # Verify every requested file before the first upload.
+          selected=()
+          for jar in "${jars[@]}"; do
+            if [[ -n "$ASSET_FILTER" && "$jar" != "$ASSET_FILTER" ]]; then continue; fi
+            expected=$(awk -v jar="$jar" '$2 == jar || $2 == "*" jar {print $1}' SHA256SUMS)
+            [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]]
+            printf '%s  %s\n' "$expected" "$jar" | sha256sum --check
+            [[ "$jar" == "ObservableBridge-${RELEASE_TAG#v}.jar" ]]
+            # Bukkit plugin game-version IDs.
+            versions='[11458,16115,16118,16124,16127,16130,17526,17527]'
+            jq --arg file "$jar" --arg type "$release_type" --argjson versions "$versions" \
+              '{displayName: $file, changelog: ((.body // "") + "\n\n" + .url), changelogType: "markdown",
+                gameVersions: $versions, releaseType: $type}' release.json > "$jar.json"
+            selected+=("$jar")
+          done
+          (( ${#selected[@]} > 0 ))
+          if [[ "$PUBLISH" != true ]]; then
+            printf 'Validated %s for CurseForge project %s\n' "${#selected[@]}" "$PROJECT_ID"
+            exit 0
+          fi
+          [[ -n "$CURSEFORGE_TOKEN" ]]
+          for jar in "${selected[@]}"; do
+            response=$(curl --fail --silent --show-error --connect-timeout 15 --max-time 180 \
+              --header "X-Api-Token: $CURSEFORGE_TOKEN" \
+              --form "metadata=<$jar.json;type=application/json" --form "file=@$jar" \
+              "https://minecraft.curseforge.com/api/projects/$PROJECT_ID/upload-file")
+            file_id=$(jq -er '.id | select(type == "number")' <<<"$response")
+            printf 'Uploaded %s as CurseForge file %s\n' "$jar" "$file_id"
+          done
