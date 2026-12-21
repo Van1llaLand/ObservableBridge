@@ -128,7 +128,7 @@ Bridge 0.2.2 проверен с входом в игру, отчётом по �
 | --- | --- | --- | --- |
 | Paper | 1.21, 1.21.1, 1.21.4, 1.21.8, 1.21.11 | 21 | ObservableAgent 0.1.0 |
 | Paper | 26.1.2, 26.2, 26.3, 26.4.1 (alpha) | 25 | ObservableAgent 0.1.0 |
-| ExoLeaf | 26.3 | 27 | Нативный API |
+| ExoLeaf(Закрытый форк) | 26.3 | 27 | Нативный API |
 
 Для Paper включите ObservableAgent 0.1.0 из текущего GitHub-релиза.
 JAR Bridge собран с target Java 21.
